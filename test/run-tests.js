@@ -822,7 +822,7 @@ await test("manifest.json has valid gecko bounds, id, startup event, allowed_spa
   );
   assert.equal(manifest.manifest_version, 2);
   assert.equal(manifest.name, "TB_ColWidth");
-  assert.equal(manifest.version, "0.2.0");
+  assert.equal(manifest.version, "0.2.1");
   assert.equal(manifest.browser_specific_settings.gecko.id, "tb_colwidth@dowlen.net");
   assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, "128.0");
   assert.equal(manifest.browser_specific_settings.gecko.strict_max_version, "160.*");
@@ -860,7 +860,7 @@ await test("node --check passes on all JS source files", () => {
 });
 
 await test("built XPI exists, contains required src/ files, and excludes docs/tests/repo files", () => {
-  const xpiPath = path.join(ROOT, "dist/tb_colwidth-0.2.0-tb.xpi");
+  const xpiPath = path.join(ROOT, "dist/tb_colwidth-0.2.1-tb.xpi");
   assert.ok(fs.existsSync(xpiPath), `Missing ${xpiPath}; run scripts/build-xpi.sh first`);
 
   const listing = execFileSync(
@@ -1090,6 +1090,158 @@ await test("lifecycle: assigned folder uses its set, unassigned folder restores 
   assert.equal(view.treeTable.getCell("dateCol").style.getPropertyValue("--dateColSplitter-width"), "240px");
 
   ext.onShutdown(false);
+});
+
+
+/* ---------- 6. Inline set create/rename/delete ---------- */
+console.log("\n[6] Inline set editor");
+
+function installBlockedDialogs() {
+  const boom = (name) => () => {
+    throw new Error(name + " is not available in a Thunderbird toolbar popup");
+  };
+  globalThis.prompt = boom("prompt");
+  globalThis.confirm = boom("confirm");
+  globalThis.alert = boom("alert");
+}
+
+function createSetPopupDoc() {
+  const doc = createMockPopupDoc();
+  const extraIds = [
+    "active-set",
+    "set-select",
+    "assign-select",
+    "btn-save-as",
+    "btn-assign",
+    "btn-rename",
+    "btn-delete",
+    "name-editor",
+    "name-input",
+    "name-editor-label",
+    "btn-name-save",
+    "btn-name-cancel",
+    "delete-confirm",
+    "delete-confirm-text",
+    "btn-delete-confirm",
+    "btn-delete-cancel",
+    "set-error",
+  ];
+  const extra = new Map(extraIds.map((id) => [id, new MockElement("div", id)]));
+  extra.get("name-editor").hidden = true;
+  extra.get("delete-confirm").hidden = true;
+  const originalGet = doc.getElementById.bind(doc);
+  doc.getElementById = (id) => extra.get(id) || originalGet(id);
+  doc._extra = extra;
+  return doc;
+}
+
+function optionValues(select) {
+  return select.children.map((c) => c.value || c.textContent);
+}
+
+await test("save, rename, and delete persist across a simulated popup reload without prompt/confirm", async () => {
+  installBlockedDialogs();
+  const doc = createSetPopupDoc();
+  const { api } = createMockApi({
+    ok: true,
+    widthsString: "dateCol:132,correspondentCol:152",
+    folderName: "Inbox",
+    folder: { id: "account1://Inbox", accountId: "account1", accountName: "Mine", name: "Inbox" },
+    isCardsView: false,
+    columns: [
+      { id: "correspondentCol", label: "Correspondents", currentPx: 152, isLastResizable: false },
+      { id: "dateCol", label: "Date", currentPx: 132, isLastResizable: true },
+    ],
+  });
+  api.colWidth.setConfig = async () => ({ ok: true });
+
+  const ctrl = createPopupController(doc, api, () => {});
+  await ctrl.load();
+  assert.equal(ctrl.handleSaveAs(), true);
+  assert.equal(doc.getElementById("name-editor").hidden, false);
+
+  doc.getElementById("name-input").value = "   ";
+  assert.equal(await ctrl.commitName(), false);
+  assert.match(doc.getElementById("set-error").textContent, /Enter a name/);
+
+  doc.getElementById("name-input").value = "Mail";
+  assert.equal(await ctrl.commitName(), true);
+  const stored = await api.storage.local.get("widthSets");
+  assert.equal(stored.widthSets.sets.length, 1);
+  assert.equal(stored.widthSets.sets[0].name, "Mail");
+  assert.equal(ctrl.getEditTarget(), stored.widthSets.sets[0].id);
+  assert.ok(optionValues(doc.getElementById("set-select")).includes(stored.widthSets.sets[0].id));
+
+  // Simulated reload: new controller, same storage.
+  const doc2 = createSetPopupDoc();
+  const ctrl2 = createPopupController(doc2, api, () => {});
+  await ctrl2.load();
+  assert.ok(optionValues(doc2.getElementById("set-select")).includes(stored.widthSets.sets[0].id));
+
+  doc2.getElementById("set-select").value = stored.widthSets.sets[0].id;
+  await ctrl2.handleSetChange();
+  assert.equal(ctrl2.handleRename(), true);
+  doc2.getElementById("name-input").value = "Mail";
+  // same name is allowed for the set being renamed
+  assert.equal(await ctrl2.commitName(), true);
+
+  ctrl2.handleRename();
+  doc2.getElementById("name-input").value = "Inbox mail";
+  assert.equal(await ctrl2.commitName(), true);
+  const renamed = await api.storage.local.get("widthSets");
+  assert.equal(renamed.widthSets.sets[0].name, "Inbox mail");
+
+  const doc3 = createSetPopupDoc();
+  const ctrl3 = createPopupController(doc3, api, () => {});
+  await ctrl3.load();
+  const labels = doc3.getElementById("set-select").children.map((c) => c.textContent);
+  assert.ok(labels.includes("Inbox mail"));
+
+  doc3.getElementById("set-select").value = renamed.widthSets.sets[0].id;
+  await ctrl3.handleSetChange();
+  assert.equal(ctrl3.handleDelete(), true);
+  assert.equal(doc3.getElementById("delete-confirm").hidden, false);
+  assert.match(doc3.getElementById("delete-confirm-text").textContent, /assignment/);
+  assert.equal(await ctrl3.confirmDelete(), true);
+  const afterDelete = await api.storage.local.get("widthSets");
+  assert.equal(afterDelete.widthSets.sets.length, 0);
+
+  const doc4 = createSetPopupDoc();
+  const ctrl4 = createPopupController(doc4, api, () => {});
+  await ctrl4.load();
+  const labels4 = doc4.getElementById("set-select").children.map((c) => c.textContent);
+  assert.deepEqual(labels4, ["Global default"]);
+});
+
+await test("duplicate set name is rejected inline and existing 0.2.0 sets stay stored", async () => {
+  installBlockedDialogs();
+  const doc = createSetPopupDoc();
+  const { api } = createMockApi({
+    ok: true,
+    widthsString: "dateCol:132",
+    folderName: "Inbox",
+    folder: { id: "account1://Inbox", accountId: "account1", name: "Inbox" },
+    isCardsView: false,
+    columns: [{ id: "dateCol", label: "Date", currentPx: 132, isLastResizable: true }],
+  });
+  await api.storage.local.set({
+    widthSets: {
+      version: 1,
+      sets: [{ id: "feeds", name: "Feeds", widths: { receivedCol: 140 } }],
+      folders: {},
+      accounts: {},
+    },
+  });
+  const ctrl = createPopupController(doc, api, () => {});
+  await ctrl.load();
+  const labels = doc.getElementById("set-select").children.map((c) => c.textContent);
+  assert.ok(labels.includes("Feeds"));
+  ctrl.handleSaveAs();
+  doc.getElementById("name-input").value = "feeds";
+  assert.equal(await ctrl.commitName(), false);
+  assert.match(doc.getElementById("set-error").textContent, /already exists/);
+  const stored = await api.storage.local.get("widthSets");
+  assert.equal(stored.widthSets.sets.length, 1);
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

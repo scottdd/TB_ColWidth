@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "TB_ColWidth",
   "description": "Edit Thunderbird and Betterbird message-list column widths in pixels, or uncheck a column to let it auto-size.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "Scott Dowlen",
   "browser_specific_settings": {
     "gecko": {

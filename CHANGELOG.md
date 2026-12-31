@@ -2,6 +2,11 @@
 
 All notable changes to TB_ColWidth are documented here.
 
+## 0.2.1 (2026-12-31)
+
+### Fixed
+- Save current as new set, Rename, and Delete now use inline fields instead of `prompt()` and `confirm()`, which do not complete reliably in a Thunderbird toolbar popup. The Edit list updates after the storage write is confirmed.
+
 ## 0.2.0 (2026-12-31)
 
 ### Added

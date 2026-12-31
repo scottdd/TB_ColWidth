@@ -6,14 +6,14 @@ TB_ColWidth is a Thunderbird and Betterbird add-on for editing message-list colu
 
 > **Trust warning:** TB_ColWidth uses a Thunderbird Experiment API (`experiment_apis`) because standard MailExtension APIs do not expose message-list column widths. Experiment add-ons run with full application privileges (the same permissions as your Thunderbird/Betterbird user). It also asks for **accountsRead** so it can see which folder is displayed and follow folder renames and moves. Install only from a source you trust or build the `.xpi` yourself from this repository.
 
-1. Build the package (or grab a built `tb_colwidth-0.2.0-tb.xpi`):
+1. Build the package (or grab a built `tb_colwidth-0.2.1-tb.xpi`):
    ```bash
    bash scripts/build-xpi.sh
    ```
-   This creates `dist/tb_colwidth-0.2.0-tb.xpi`.
+   This creates `dist/tb_colwidth-0.2.1-tb.xpi`.
 2. In Thunderbird or Betterbird, open **Tools -> Add-ons and Themes** (or **Menu -> Add-ons and Themes**).
 3. Click the gear icon and choose **Install Add-on From File...**.
-4. Select `dist/tb_colwidth-0.2.0-tb.xpi` and confirm installation.
+4. Select `dist/tb_colwidth-0.2.1-tb.xpi` and confirm installation.
 
 Tested/targeted versions: Thunderbird and Betterbird **128.0** through **160.*** (manifest `strict_min_version: "128.0"`, `strict_max_version: "160.*"`).
 
@@ -31,10 +31,10 @@ Tested/targeted versions: Thunderbird and Betterbird **128.0** through **160.***
 
 Until you create a set, widths stay global, the same as version 0.1.x.
 
-1. **Save current as new set…** stores the widths now shown for this folder.
+1. **Save current as new set…** opens a name field. Enter a name and click **Save** to store the widths now shown for this folder.
 2. Choose that set in **Edit**, then choose **Assign to**: this folder, this folder + subfolders, or this account, and click **Assign**.
 3. **Remove assignment** clears the assignment that currently applies to this folder.
-4. **Rename** and **Delete** manage the selected set. Delete asks for confirmation and removes that set's assignments.
+4. **Rename** opens a name field. **Delete** shows an inline confirmation that says how many assignments will be removed.
 
 The line under the title says which set is active and why, for example `Delegated, inherited from account Work` or `Global default`.
 

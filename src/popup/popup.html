@@ -38,6 +38,18 @@
         <button type="button" id="btn-rename" class="btn btn-secondary">Rename</button>
         <button type="button" id="btn-delete" class="btn btn-secondary">Delete</button>
       </div>
+      <div id="name-editor" class="sets-row" hidden>
+        <label class="sets-label" for="name-input" id="name-editor-label">Name</label>
+        <input id="name-input" class="sets-input" type="text" maxlength="60" autocomplete="off">
+        <button type="button" id="btn-name-save" class="btn btn-primary">Save</button>
+        <button type="button" id="btn-name-cancel" class="btn btn-secondary">Cancel</button>
+      </div>
+      <div id="delete-confirm" class="sets-row" hidden>
+        <span id="delete-confirm-text" class="delete-text"></span>
+        <button type="button" id="btn-delete-confirm" class="btn btn-secondary">Delete</button>
+        <button type="button" id="btn-delete-cancel" class="btn btn-secondary">Cancel</button>
+      </div>
+      <p id="set-error" class="status error" hidden></p>
     </section>
 
     <form id="columns-form" class="columns-form" novalidate>

@@ -58,7 +58,7 @@ Checked directly against Mozilla Mercurial sources for `comm-esr128`, `comm-esr1
 ## Build and test
 
 ```bash
-# Build dist/tb_colwidth-0.2.0-tb.xpi
+# Build dist/tb_colwidth-0.2.1-tb.xpi
 bash scripts/build-xpi.sh
 
 # Run all unit, popup-DOM, experiment-VM, manifest, and XPI packaging tests
@@ -96,3 +96,7 @@ The displayed folder is read from `about:3pane` `gFolder` and converted with the
 A set stores `colId: px` for a fixed width and `colId: null` for explicit auto. A missing key falls back to the global width for that column.
 
 Applying a set changes header CSS only. It does not write `xulstore.json`. A divider drag in a folder with an active set updates that set in memory, persists it through `colWidth.onSetDrag`, and restores the global widths string captured on pointerdown.
+
+## Popup dialogs (0.2.1)
+
+Do not use `window.prompt()`, `confirm()`, or `alert()` in the toolbar popup. In a WebExtension popup panel those dialogs can fail to appear or return as if cancelled, so the set is never stored. Name entry and delete confirmation are inline rows in `popup/popup.html`. After a write, the popup reads `storage.local` back before refreshing the Edit dropdown.

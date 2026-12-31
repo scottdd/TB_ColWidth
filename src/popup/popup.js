@@ -26,7 +26,7 @@ export const BACKUP_STORAGE_KEY = "lastWidthsBackup";
  * Create the popup controller bound to a document and WebExtension browser API.
  * Exported so automated tests can exercise the controller against a mock DOM.
  */
-export function createPopupController(doc, api, closeWindow, promptFn, confirmFn) {
+export function createPopupController(doc, api, closeWindow) {
   const folderBadge = doc.getElementById("folder-badge");
   const noticeEl = doc.getElementById("notice");
   const formEl = doc.getElementById("columns-form");
@@ -43,9 +43,18 @@ export function createPopupController(doc, api, closeWindow, promptFn, confirmFn
   const btnAssign = doc.getElementById("btn-assign");
   const btnRename = doc.getElementById("btn-rename");
   const btnDelete = doc.getElementById("btn-delete");
+  const nameEditor = doc.getElementById("name-editor");
+  const nameInput = doc.getElementById("name-input");
+  const nameLabel = doc.getElementById("name-editor-label");
+  const btnNameSave = doc.getElementById("btn-name-save");
+  const btnNameCancel = doc.getElementById("btn-name-cancel");
+  const deleteConfirm = doc.getElementById("delete-confirm");
+  const deleteText = doc.getElementById("delete-confirm-text");
+  const btnDeleteConfirm = doc.getElementById("btn-delete-confirm");
+  const btnDeleteCancel = doc.getElementById("btn-delete-cancel");
+  const setError = doc.getElementById("set-error");
 
-  const ask = promptFn || ((message, value) => (typeof prompt === "function" ? prompt(message, value) : null));
-  const confirmAsk = confirmFn || ((message) => (typeof confirm === "function" ? confirm(message) : false));
+  let nameMode = null; // "create" | "rename"
 
   let state = null;
   let rows = [];
@@ -74,12 +83,61 @@ export function createPopupController(doc, api, closeWindow, promptFn, confirmFn
     return store;
   }
 
-  async function writeStore(next) {
-    store = normalizeStore(next);
-    await api.storage.local.set({ [SETS_STORAGE_KEY]: store });
-    if (api.colWidth.setConfig) {
-      await api.colWidth.setConfig(store);
+  function showSetError(message) {
+    if (setError) {
+      setError.textContent = message;
+      setError.hidden = !message;
     }
+    setStatus(message, "error");
+  }
+
+  function clearSetError() {
+    if (setError) {
+      setError.textContent = "";
+      setError.hidden = true;
+    }
+  }
+
+  async function writeStore(next) {
+    const normalized = normalizeStore(next);
+    await api.storage.local.set({ [SETS_STORAGE_KEY]: normalized });
+    // Confirm the write before updating the dropdown.
+    const stored = await api.storage.local.get(SETS_STORAGE_KEY);
+    const confirmed = normalizeStore(stored?.[SETS_STORAGE_KEY]);
+    if (JSON.stringify(confirmed) !== JSON.stringify(normalized)) {
+      throw new Error("The width set was not saved.");
+    }
+    store = confirmed;
+    if (api.colWidth.setConfig) {
+      try {
+        await api.colWidth.setConfig(store);
+      } catch (err) {
+        // Storage already holds the set; live apply can catch up on the next refresh.
+        showSetError(`Saved, but the message list was not updated: ${err.message || err}`);
+      }
+    }
+  }
+
+  function hideInlineEditors() {
+    if (nameEditor) nameEditor.hidden = true;
+    if (deleteConfirm) deleteConfirm.hidden = true;
+    nameMode = null;
+  }
+
+  function openNameEditor(mode, initial) {
+    if (!nameEditor || !nameInput) return;
+    if (deleteConfirm) deleteConfirm.hidden = true;
+    nameMode = mode;
+    nameEditor.hidden = false;
+    if (nameLabel) nameLabel.textContent = mode === "rename" ? "Rename" : "Name";
+    nameInput.value = initial || "";
+    clearSetError();
+    if (typeof nameInput.focus === "function") nameInput.focus();
+  }
+
+  function duplicateName(name, exceptId) {
+    const needle = name.toLowerCase();
+    return store.sets.some((s) => s.id !== exceptId && s.name.toLowerCase() === needle);
   }
 
   async function refreshUndoButton() {
@@ -366,20 +424,65 @@ export function createPopupController(doc, api, closeWindow, promptFn, confirmFn
     renderSetControls();
   }
 
-  async function handleSaveAs() {
-    if (!state?.ok) return false;
-    const name = ask("Name for the new width set", "Mail");
-    if (!name || !String(name).trim()) return false;
-    const globalMap = parseWidthsString(state.widthsString || "");
-    const resolved = resolveAssignment(store, state.folder);
+  function handleSaveAs() {
+    if (!state?.ok) {
+      showSetError("Open a mail folder in Table View before saving a set.");
+      return false;
+    }
+    openNameEditor("create", "");
+    return true;
+  }
+
+  async function commitName() {
+    const name = String(nameInput?.value || "").trim();
+    if (!name) {
+      showSetError("Enter a name.");
+      return false;
+    }
+    if (nameMode === "rename") {
+      if (editTarget === "global") return false;
+      if (duplicateName(name, editTarget)) {
+        showSetError("A set with that name already exists.");
+        return false;
+      }
+      try {
+        await writeStore(renameSet(store, editTarget, name));
+      } catch (err) {
+        showSetError(err.message || String(err));
+        return false;
+      }
+      hideInlineEditors();
+      await load();
+      editTarget = editTarget;
+      renderSetControls();
+      setStatus("Set renamed.", "success");
+      return true;
+    }
+
+    if (nameMode !== "create") return false;
+    if (duplicateName(name, null)) {
+      showSetError("A set with that name already exists.");
+      return false;
+    }
+    const globalMap = parseWidthsString(state?.widthsString || "");
+    const resolved = resolveAssignment(store, state?.folder);
     const active = resolved.setId ? findSet(store, resolved.setId) : null;
     const effective = effectiveWidthsMap(globalMap, active?.widths);
-    const widths = snapshotVisibleWidths(state.columns, effective);
-    const created = createSet(store, String(name).trim(), widths);
-    await writeStore(created.store);
+    const widths = snapshotVisibleWidths(state?.columns || [], effective);
+    const created = createSet(store, name, widths);
+    try {
+      await writeStore(created.store);
+    } catch (err) {
+      showSetError(err.message || String(err));
+      return false;
+    }
+    hideInlineEditors();
     editTarget = created.setId;
+    editTargetInitialized = true;
     await load();
-    setStatus(`Created set "${String(name).trim()}". Assign it to a folder or account.`, "success");
+    editTarget = created.setId;
+    renderSetControls();
+    setStatus(`Created set "${name}". Assign it to a folder or account.`, "success");
     return true;
   }
 
@@ -416,28 +519,39 @@ export function createPopupController(doc, api, closeWindow, promptFn, confirmFn
     return true;
   }
 
-  async function handleRename() {
+  function handleRename() {
     if (editTarget === "global") return false;
     const set = findSet(store, editTarget);
     if (!set) return false;
-    const name = ask("Rename width set", set.name);
-    if (!name || !String(name).trim()) return false;
-    await writeStore(renameSet(store, editTarget, String(name).trim()));
-    await load();
-    setStatus("Set renamed.", "success");
+    openNameEditor("rename", set.name);
     return true;
   }
 
-  async function handleDelete() {
+  function handleDelete() {
     if (editTarget === "global") return false;
     const set = findSet(store, editTarget);
-    if (!set) return false;
+    if (!set || !deleteConfirm) return false;
+    if (nameEditor) nameEditor.hidden = true;
+    nameMode = null;
     const n = countAssignments(store, editTarget);
-    const ok = confirmAsk(
-      `Delete "${set.name}"? ${n} assignment${n === 1 ? "" : "s"} will be removed.`
-    );
-    if (!ok) return false;
-    await writeStore(deleteSet(store, editTarget));
+    if (deleteText) {
+      deleteText.textContent = `Delete "${set.name}"? ${n} assignment${n === 1 ? "" : "s"} will be removed.`;
+    }
+    deleteConfirm.hidden = false;
+    clearSetError();
+    return true;
+  }
+
+  async function confirmDelete() {
+    if (editTarget === "global") return false;
+    const deletedId = editTarget;
+    try {
+      await writeStore(deleteSet(store, deletedId));
+    } catch (err) {
+      showSetError(err.message || String(err));
+      return false;
+    }
+    hideInlineEditors();
     editTarget = "global";
     await load();
     setStatus("Set deleted.", "success");
@@ -453,6 +567,18 @@ export function createPopupController(doc, api, closeWindow, promptFn, confirmFn
   if (btnAssign) btnAssign.addEventListener("click", handleAssign);
   if (btnRename) btnRename.addEventListener("click", handleRename);
   if (btnDelete) btnDelete.addEventListener("click", handleDelete);
+  if (btnNameSave) btnNameSave.addEventListener("click", () => commitName());
+  if (btnNameCancel) btnNameCancel.addEventListener("click", () => hideInlineEditors());
+  if (btnDeleteConfirm) btnDeleteConfirm.addEventListener("click", () => confirmDelete());
+  if (btnDeleteCancel) btnDeleteCancel.addEventListener("click", () => hideInlineEditors());
+  if (nameInput) {
+    nameInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        commitName();
+      }
+    });
+  }
 
   return {
     load,
@@ -464,6 +590,10 @@ export function createPopupController(doc, api, closeWindow, promptFn, confirmFn
     handleAssign,
     handleRename,
     handleDelete,
+    commitName,
+    confirmDelete,
+    hideInlineEditors,
+    isInlineOpen: () => Boolean((nameEditor && !nameEditor.hidden) || (deleteConfirm && !deleteConfirm.hidden)),
     handleSetChange,
     getRows: () => rows,
     getEditTarget: () => editTarget,
@@ -477,6 +607,10 @@ if (typeof document !== "undefined" && typeof browser !== "undefined") {
   );
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (controller.isInlineOpen()) {
+        controller.hideInlineEditors();
+        return;
+      }
       window.close();
     }
   });
