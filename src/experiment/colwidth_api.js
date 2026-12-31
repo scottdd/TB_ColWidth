@@ -7,9 +7,21 @@ var { XULStoreUtils } = ChromeUtils.importESModule(
 var { ExtensionSupport } = ChromeUtils.importESModule(
   "resource:///modules/ExtensionSupport.sys.mjs"
 );
+var { MailServices } = ChromeUtils.importESModule(
+  "resource:///modules/MailServices.sys.mjs"
+);
 
 const WINDOW_LISTENER_ID = "tb_colwidth@dowlen.net";
 const APPLIED_ATTR = "data-tb-colwidth-applied";
+
+// Shared between startup hooks and API calls in this experiment instance.
+const runtime = {
+  config: emptyConfig(),
+  dragListeners: new Set(),
+  owner: null,
+  // Last global widths string that was not produced by a drag inside an assigned folder.
+  lastGlobal: null,
+};
 
 /**
  * Parse "colId:px,colId:px" into a Map<string, number>.
@@ -37,6 +49,133 @@ function getSavedWidthsMap() {
   const raw = XULStoreUtils.getValue("messenger", "columns", "widths") || "";
   return parseWidths(raw);
 }
+
+function getGlobalWidthsString() {
+  return XULStoreUtils.getValue("messenger", "columns", "widths") || "";
+}
+
+/**
+ * Build the same folder id MailExtension folders use: "accountId:/path".
+ * Schema notes that rename/move change this id; background remaps assignments.
+ */
+function folderIdentity(folder) {
+  if (!folder || !folder.server) return null;
+  try {
+    const server = folder.server;
+    const account = MailServices.accounts.findAccountForServer(server);
+    if (!account) return null;
+    const accountId = account.key;
+    const rootURI = server.rootFolder.URI;
+    let nativePath;
+    if (rootURI === folder.URI) {
+      nativePath = "/";
+    } else if (server.type === "imap") {
+      nativePath = folder.URI.substring(rootURI.length);
+    } else {
+      const filePath = Services.io.newURI(folder.URI).filePath;
+      nativePath = filePath.split("/").map(decodeURIComponent).join("/");
+    }
+    const smart = server.hostName === "smart mailboxes";
+    let id = `${accountId}:/${nativePath}`;
+    let path = nativePath;
+    if (smart) {
+      const unified = nativePath === "/unified" || nativePath.startsWith("/unified/");
+      id = unified ? `unified:/${nativePath}` : `tag:/${nativePath.substring(5)}`;
+      path = unified ? `/unified${nativePath}` : `/tag${nativePath.substring(5)}`;
+    }
+    return {
+      id,
+      accountId: smart ? "" : accountId,
+      path,
+      name: folder.isServer ? "Root" : folder.prettyName || folder.name || "",
+      accountName: smart ? "" : server.prettyName || "",
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function splitFolderId(folderId) {
+  if (typeof folderId !== "string") return null;
+  const sep = folderId.indexOf(":/");
+  if (sep <= 0) return null;
+  return { accountId: folderId.slice(0, sep), path: folderId.slice(sep + 1) };
+}
+
+function ancestorFolderIds(folderId) {
+  const parts = splitFolderId(folderId);
+  if (!parts) return [];
+  const segments = parts.path.split("/").filter(Boolean);
+  const ancestors = [];
+  for (let n = segments.length - 1; n >= 1; n--) {
+    ancestors.push(`${parts.accountId}:/${"/" + segments.slice(0, n).join("/")}`);
+  }
+  return ancestors;
+}
+
+function emptyConfig() {
+  return { sets: [], folders: {}, accounts: {} };
+}
+
+function findSet(config, setId) {
+  return (config.sets || []).find((s) => s.id === setId) || null;
+}
+
+function resolveAssignment(config, folder) {
+  if (!folder || !folder.id) {
+    return { setId: null, source: "global", reason: "Global default" };
+  }
+  const own = config.folders?.[folder.id];
+  if (own && findSet(config, own.setId)) {
+    return {
+      setId: own.setId,
+      source: "folder",
+      reason: `${findSet(config, own.setId).name}, assigned to this folder`,
+    };
+  }
+  for (const ancestorId of ancestorFolderIds(folder.id)) {
+    const asg = config.folders?.[ancestorId];
+    if (asg && asg.includeSubfolders && findSet(config, asg.setId)) {
+      const ancestorName = ancestorId.split("/").filter(Boolean).pop() || ancestorId;
+      return {
+        setId: asg.setId,
+        source: "ancestor",
+        reason: `${findSet(config, asg.setId).name}, inherited from ${ancestorName} (includes subfolders)`,
+      };
+    }
+  }
+  const accountId = folder.accountId || splitFolderId(folder.id)?.accountId;
+  if (accountId && config.accounts?.[accountId] && findSet(config, config.accounts[accountId])) {
+    const set = findSet(config, config.accounts[accountId]);
+    const label = folder.accountName || accountId;
+    return {
+      setId: config.accounts[accountId],
+      source: "account",
+      reason: `${set.name}, inherited from account ${label}`,
+    };
+  }
+  return { setId: null, source: "global", reason: "Global default" };
+}
+
+function effectiveWidthsMap(globalMap, setWidths) {
+  const map = new Map(globalMap);
+  if (!setWidths) return map;
+  for (const [id, val] of Object.entries(setWidths)) {
+    if (val === null) map.delete(id);
+    else {
+      const px = Math.round(Number(val));
+      if (Number.isFinite(px) && px > 0) map.set(id, px);
+    }
+  }
+  return map;
+}
+
+function widthsMapToObject(map) {
+  const out = {};
+  for (const [k, v] of map) out[k] = v;
+  return out;
+}
+
 
 /**
  * Return the active about:3pane contentWindow from the most recent mail:3pane window.
@@ -156,6 +295,32 @@ function revertAppliedWidths(treeTable) {
   }
 }
 
+
+function widthsForAbout3Pane(about3Pane) {
+  const globalMap = getSavedWidthsMap();
+  const folder = folderIdentity(about3Pane?.gFolder);
+  const resolved = resolveAssignment(runtime.config, folder);
+  if (!resolved.setId) return globalMap;
+  const set = findSet(runtime.config, resolved.setId);
+  return effectiveWidthsMap(globalMap, set?.widths);
+}
+
+function restoreGlobalXulstore(snapshot) {
+  if (snapshot) {
+    XULStoreUtils.setValue("messenger", "columns", "widths", snapshot);
+  } else {
+    XULStoreUtils.removeValue("messenger", "columns", "widths");
+  }
+}
+
+function emitDrag(info) {
+  for (const listener of runtime.dragListeners) {
+    try {
+      listener(info);
+    } catch (_) {}
+  }
+}
+
 var colWidth = class extends ExtensionCommon.ExtensionAPI {
   constructor(extension) {
     super(extension);
@@ -167,6 +332,8 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
   onStartup() {
     if (this._started) return;
     this._started = true;
+    runtime.owner = this;
+    runtime.lastGlobal = getGlobalWidthsString();
 
     ExtensionSupport.registerWindowListener(WINDOW_LISTENER_ID, {
       chromeURLs: ["chrome://messenger/content/messenger.xhtml"],
@@ -190,9 +357,17 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
     }
 
     const shouldRevertStyles = !isAppShutdown;
+    if (shouldRevertStyles) {
+      const globalMap = getSavedWidthsMap();
+      for (const about3Pane of getAllAbout3PaneWindows()) {
+        const treeTable = getTreeTable(about3Pane);
+        if (treeTable) applyWidthsToTreeTable(treeTable, globalMap);
+      }
+    }
     for (const win of Array.from(this._windows.keys())) {
       this._detachMailWindow(win, shouldRevertStyles);
     }
+    runtime.owner = null;
     this._windows.clear();
     this._tabCleanups.clear();
   }
@@ -291,7 +466,7 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
         if (state.applying) return;
         state.applying = true;
         try {
-          applyWidthsToTreeTable(treeTable, getSavedWidthsMap());
+          applyWidthsToTreeTable(treeTable, widthsForAbout3Pane(about3Pane));
         } finally {
           // Discard mutations caused by our own style writes before re-arming.
           if (state.observer && typeof state.observer.takeRecords === "function") {
@@ -318,6 +493,55 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
           attributeFilter: ["data-resizable", "hidden", "style"],
         });
       }
+
+      // Snapshot global widths before a drag can overwrite xulstore.
+      state.onPointerDown = (event) => {
+        const splitter = event.target?.closest?.('hr[is="pane-splitter"]');
+        if (!splitter) return;
+        state.globalBeforeDrag = getGlobalWidthsString();
+        runtime.lastGlobal = state.globalBeforeDrag;
+      };
+      treeTable.addEventListener("pointerdown", state.onPointerDown, true);
+
+      state.onColumnResized = (event) => {
+        const folder = folderIdentity(about3Pane.gFolder);
+        const resolved = resolveAssignment(runtime.config, folder);
+        if (!resolved.setId) {
+          const remember = () => {
+            runtime.lastGlobal = getGlobalWidthsString();
+          };
+          remember();
+          Promise.resolve().then(remember);
+          if (typeof about3Pane.setTimeout === "function") about3Pane.setTimeout(remember, 0);
+          return;
+        }
+        const column = event.detail?.column;
+        const width = Math.round(Number(event.detail?.splitter?.width));
+        if (!column || !Number.isFinite(width) || width <= 0) return;
+
+        const set = findSet(runtime.config, resolved.setId);
+        if (set) {
+          set.widths = { ...(set.widths || {}), [column]: width };
+        }
+        const snapshot =
+          typeof state.globalBeforeDrag === "string"
+            ? state.globalBeforeDrag
+            : typeof runtime.lastGlobal === "string"
+              ? runtime.lastGlobal
+              : getGlobalWidthsString();
+
+        const restore = () => restoreGlobalXulstore(snapshot);
+        // about3Pane writes xulstore in its own column-resized listener.
+        // Restore after this dispatch, and again on the next task in case we ran first.
+        restore();
+        Promise.resolve().then(restore);
+        if (typeof about3Pane.setTimeout === "function") {
+          about3Pane.setTimeout(restore, 0);
+        }
+        emitDrag({ setId: resolved.setId, columnId: column, width });
+        applyWidthsToTreeTable(treeTable, widthsForAbout3Pane(about3Pane));
+      };
+      treeTable.addEventListener("column-resized", state.onColumnResized);
 
       state.onUnload = () => {
         this._detachTab(tab, false);
@@ -363,6 +587,16 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
         state.observer.disconnect();
       } catch (_) {}
     }
+    if (state.treeTable && state.onPointerDown) {
+      try {
+        state.treeTable.removeEventListener("pointerdown", state.onPointerDown, true);
+      } catch (_) {}
+    }
+    if (state.treeTable && state.onColumnResized) {
+      try {
+        state.treeTable.removeEventListener("column-resized", state.onColumnResized);
+      } catch (_) {}
+    }
     if (revertStyles && state.treeTable) {
       try {
         revertAppliedWidths(state.treeTable);
@@ -370,9 +604,23 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
     }
   }
 
-  getAPI() {
+  getAPI(context) {
     return {
       colWidth: {
+        onSetDrag: new ExtensionCommon.EventManager({
+          context,
+          name: "colWidth.onSetDrag",
+          register: (fire) => {
+            const listener = (info) => {
+              fire.async(info);
+            };
+            runtime.dragListeners.add(listener);
+            return () => {
+              runtime.dragListeners.delete(listener);
+            };
+          },
+        }).api(),
+
         async getState() {
           const widthsString =
             XULStoreUtils.getValue("messenger", "columns", "widths") || "";
@@ -397,6 +645,7 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
               reason: "no-thread-tree",
               widthsString,
               folderName: about3Pane.gFolder?.name || "",
+              folder: folderIdentity(about3Pane.gFolder),
               isCardsView: false,
               columns: [],
             };
@@ -438,13 +687,47 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
             };
           });
 
+          const folder = folderIdentity(about3Pane.gFolder);
+          const resolved = resolveAssignment(runtime.config, folder);
           return {
             ok: true,
             widthsString,
-            folderName: about3Pane.gFolder?.name || "",
+            folderName: about3Pane.gFolder?.name || folder?.name || "",
+            folder,
+            activeSetId: resolved.setId,
+            activeReason: resolved.reason,
+            activeSource: resolved.source,
             isCardsView,
             columns,
           };
+        },
+
+        async setConfig(config) {
+          runtime.config = config && typeof config === "object" ? config : emptyConfig();
+          if (!Array.isArray(runtime.config.sets)) runtime.config.sets = [];
+          if (!runtime.config.folders) runtime.config.folders = {};
+          if (!runtime.config.accounts) runtime.config.accounts = {};
+          let updatedTabs = 0;
+          for (const about3Pane of getAllAbout3PaneWindows()) {
+            const treeTable = getTreeTable(about3Pane);
+            if (treeTable) {
+              applyWidthsToTreeTable(treeTable, widthsForAbout3Pane(about3Pane));
+              updatedTabs += 1;
+            }
+          }
+          return { ok: true, updatedTabs };
+        },
+
+        async refresh() {
+          let updatedTabs = 0;
+          for (const about3Pane of getAllAbout3PaneWindows()) {
+            const treeTable = getTreeTable(about3Pane);
+            if (treeTable) {
+              applyWidthsToTreeTable(treeTable, widthsForAbout3Pane(about3Pane));
+              updatedTabs += 1;
+            }
+          }
+          return { ok: true, updatedTabs };
         },
 
         async applyWidths(widthsString) {
@@ -454,13 +737,13 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
           } else {
             XULStoreUtils.removeValue("messenger", "columns", "widths");
           }
+          runtime.lastGlobal = normalized;
 
-          const savedMap = parseWidths(normalized);
           let updatedTabs = 0;
           for (const about3Pane of getAllAbout3PaneWindows()) {
             const treeTable = getTreeTable(about3Pane);
             if (treeTable) {
-              applyWidthsToTreeTable(treeTable, savedMap);
+              applyWidthsToTreeTable(treeTable, widthsForAbout3Pane(about3Pane));
               updatedTabs += 1;
             }
           }

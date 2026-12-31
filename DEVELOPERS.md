@@ -6,6 +6,8 @@
 src/
   manifest.json             # MV2 manifest with Experiment API (events: ["startup"]) and gecko version bounds
   lib/widths.js             # Pure parse/serialize/validate/merge logic (ESM, zero deps)
+  lib/sets.js               # Named sets, assignment resolution, rename/move remap
+  background.js             # storage.local sync, mailTabs folder changes, folder rename/move
   experiment/
     schema.json             # WebExtension Experiment schema for browser.colWidth
     colwidth_api.js         # Experiment implementation (XULStoreUtils, ExtensionSupport, MutationObserver)
@@ -56,7 +58,7 @@ Checked directly against Mozilla Mercurial sources for `comm-esr128`, `comm-esr1
 ## Build and test
 
 ```bash
-# Build dist/tb_colwidth-0.1.1-tb.xpi
+# Build dist/tb_colwidth-0.2.0-tb.xpi
 bash scripts/build-xpi.sh
 
 # Run all unit, popup-DOM, experiment-VM, manifest, and XPI packaging tests
@@ -75,3 +77,22 @@ Offline rebuild requires only `bash`, `python3`, and `node` (no network access o
 ## Roadmap
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for potential v2+ ideas.
+
+## Named width sets (0.2.0)
+
+Sets and assignments live in `browser.storage.local` under `widthSets`. They are not written to `xulstore.json`.
+
+Resolution for the displayed folder:
+
+1. The folder's own assignment.
+2. The nearest ancestor whose assignment includes subfolders.
+3. The account assignment.
+4. Betterbird's global widths.
+
+Folder ids are MailExtension ids, `accountId:/path` (for example `account1://Inbox`). The schema says a rename or move invalidates that id because the path changes. `background.js` listens to `folders.onRenamed`, `folders.onMoved`, and `folders.onDeleted` and rewrites or drops matching keys, including descendants.
+
+The displayed folder is read from `about:3pane` `gFolder` and converted with the same id scheme, so rebuild hooks can re-apply without waiting on `mailTabs`. `background.js` also calls `mailTabs.getCurrent()` and listens to `mailTabs.onDisplayedFolderChanged` (both need `accountsRead`) and then asks the experiment to refresh.
+
+A set stores `colId: px` for a fixed width and `colId: null` for explicit auto. A missing key falls back to the global width for that column.
+
+Applying a set changes header CSS only. It does not write `xulstore.json`. A divider drag in a folder with an active set updates that set in memory, persists it through `colWidth.onSetDrag`, and restores the global widths string captured on pointerdown.

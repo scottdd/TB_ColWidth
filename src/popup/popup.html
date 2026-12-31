@@ -11,11 +11,35 @@
       <h1>Column Widths</h1>
       <span id="folder-badge" class="folder-badge" hidden></span>
     </div>
-    <p class="subtitle">Widths apply globally to all folders. Unchecked columns auto-size.</p>
+    <p class="subtitle">Unchecked columns auto-size. Named sets can override the global widths.</p>
+    <p id="active-set" class="active-set">Active: Global default</p>
   </header>
 
   <main id="content" class="content">
     <div id="notice" class="notice" hidden></div>
+
+    <section id="sets-panel" class="sets-panel">
+      <div class="sets-row">
+        <label class="sets-label" for="set-select">Edit</label>
+        <select id="set-select" class="sets-select"></select>
+        <button type="button" id="btn-save-as" class="btn btn-secondary">Save current as new set…</button>
+      </div>
+      <div class="sets-row">
+        <label class="sets-label" for="assign-select">Assign to</label>
+        <select id="assign-select" class="sets-select">
+          <option value="folder">This folder</option>
+          <option value="subfolders">This folder + subfolders</option>
+          <option value="account">This account</option>
+          <option value="remove">Remove assignment</option>
+        </select>
+        <button type="button" id="btn-assign" class="btn btn-secondary">Assign</button>
+      </div>
+      <div class="sets-row">
+        <button type="button" id="btn-rename" class="btn btn-secondary">Rename</button>
+        <button type="button" id="btn-delete" class="btn btn-secondary">Delete</button>
+      </div>
+    </section>
+
     <form id="columns-form" class="columns-form" novalidate>
       <div id="column-list" class="column-list" role="list"></div>
 

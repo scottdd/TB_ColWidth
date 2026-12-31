@@ -2,6 +2,15 @@
 
 All notable changes to TB_ColWidth are documented here.
 
+## 0.2.0 (2026-12-31)
+
+### Added
+- Named width sets stored in the add-on's local storage, separate from Betterbird's global `xulstore.json` widths.
+- Assign a set to one folder, to a folder and its subfolders, or to a whole account. Resolution order: this folder, nearest ancestor assigned with subfolders, account, then the global widths.
+- Panel shows the active set and why it applies, and can create, rename, and delete sets. Deleting a set removes its assignments.
+- Dragging a divider while a set is active saves the new width into that set and restores the global widths string.
+- Folder rename and move remap saved assignments, including subfolders. Deleted folders drop their assignments.
+
 ## 0.1.1 (2026-12-31)
 
 ### Fixed

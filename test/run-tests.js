@@ -24,6 +24,16 @@ import {
   BACKUP_STORAGE_KEY,
   createPopupController,
 } from "../src/popup/popup.js";
+import {
+  normalizeStore,
+  resolveAssignment,
+  effectiveWidthsMap,
+  deleteSet,
+  captureDragIntoSet,
+  remapFolderIds,
+  ancestorFolderIds,
+} from "../src/lib/sets.js";
+import { parseWidthsString as parseGlobal } from "../src/lib/widths.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -343,6 +353,21 @@ function createMockTreeTable(columnDefs) {
     getObserverCount() {
       return observers.size;
     },
+    listeners: new Map(),
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (!this.listeners.has(type)) return;
+      this.listeners.set(
+        type,
+        this.listeners.get(type).filter((f) => f !== fn)
+      );
+    },
+    dispatch(type, event) {
+      for (const fn of this.listeners.get(type) || []) fn(event);
+    },
   };
 
   const listeners = new Map();
@@ -419,6 +444,12 @@ function loadExperimentInSandbox(initialWidthsString) {
           this.extension = ext;
         }
       },
+      EventManager: class {
+        constructor() {}
+        api() {
+          return { addListener() {}, removeListener() {} };
+        }
+      },
     },
     Services: {
       wm: {
@@ -443,6 +474,17 @@ function loadExperimentInSandbox(initialWidthsString) {
               },
               removeValue() {
                 storedWidths = "";
+              },
+            },
+          };
+        }
+        if (uri === "resource:///modules/MailServices.sys.mjs") {
+          return {
+            MailServices: {
+              accounts: {
+                findAccountForServer(server) {
+                  return server?.account || null;
+                },
               },
             },
           };
@@ -477,6 +519,9 @@ function loadExperimentInSandbox(initialWidthsString) {
     ColWidthClass: sandbox.colWidth,
     createMailWindow,
     getStoredWidths: () => storedWidths,
+    setStoredWidths: (value) => {
+      storedWidths = value;
+    },
     getWindowListenerCount: () => windowListeners.size,
   };
 }
@@ -777,7 +822,7 @@ await test("manifest.json has valid gecko bounds, id, startup event, allowed_spa
   );
   assert.equal(manifest.manifest_version, 2);
   assert.equal(manifest.name, "TB_ColWidth");
-  assert.equal(manifest.version, "0.1.1");
+  assert.equal(manifest.version, "0.2.0");
   assert.equal(manifest.browser_specific_settings.gecko.id, "tb_colwidth@dowlen.net");
   assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, "128.0");
   assert.equal(manifest.browser_specific_settings.gecko.strict_max_version, "160.*");
@@ -798,7 +843,8 @@ await test("experiment schema.json declares colWidth.getState and colWidth.apply
   assert.equal(schema.length, 1);
   assert.equal(schema[0].namespace, "colWidth");
   const fnNames = schema[0].functions.map((f) => f.name);
-  assert.deepEqual(fnNames, ["getState", "applyWidths"]);
+  assert.deepEqual(fnNames, ["getState", "applyWidths", "setConfig", "refresh"]);
+  assert.deepEqual(schema[0].events.map((e) => e.name), ["onSetDrag"]);
 });
 
 await test("node --check passes on all JS source files", () => {
@@ -814,7 +860,7 @@ await test("node --check passes on all JS source files", () => {
 });
 
 await test("built XPI exists, contains required src/ files, and excludes docs/tests/repo files", () => {
-  const xpiPath = path.join(ROOT, "dist/tb_colwidth-0.1.1-tb.xpi");
+  const xpiPath = path.join(ROOT, "dist/tb_colwidth-0.2.0-tb.xpi");
   assert.ok(fs.existsSync(xpiPath), `Missing ${xpiPath}; run scripts/build-xpi.sh first`);
 
   const listing = execFileSync(
@@ -834,6 +880,8 @@ await test("built XPI exists, contains required src/ files, and excludes docs/te
     "lib/widths.js",
     "experiment/schema.json",
     "experiment/colwidth_api.js",
+    "background.js",
+    "lib/sets.js",
     "popup/popup.html",
     "popup/popup.css",
     "popup/popup.js",
@@ -853,6 +901,195 @@ await test("built XPI exists, contains required src/ files, and excludes docs/te
     }
     assert.ok(!forbiddenExact.includes(entry), `XPI should not include ${entry}`);
   }
+});
+
+
+/* ---------- 5. Named width sets ---------- */
+console.log("\n[5] Named width sets");
+
+await test("storage migration: missing 0.1.x data becomes an empty store", () => {
+  const store = normalizeStore(undefined);
+  assert.deepEqual(store.sets, []);
+  assert.deepEqual(store.folders, {});
+  assert.deepEqual(store.accounts, {});
+  const resolved = resolveAssignment(store, { id: "account1://Inbox", accountId: "account1" });
+  assert.equal(resolved.setId, null);
+  assert.equal(resolved.reason, "Global default");
+});
+
+await test("resolution order: folder, nearest include-subfolders ancestor, account, global", () => {
+  const store = normalizeStore({
+    sets: [
+      { id: "mail", name: "Mail", widths: { dateCol: 140 } },
+      { id: "deleg", name: "Delegated", widths: { dateCol: 180 } },
+      { id: "feeds", name: "Feeds", widths: { receivedCol: 160 } },
+      { id: "parent", name: "Parent", widths: { subjectCol: 300 } },
+    ],
+    folders: {
+      "account1://Inbox": { setId: "mail", includeSubfolders: false },
+      "account1://Projects": { setId: "parent", includeSubfolders: true },
+      "account1://Projects/A/B": { setId: "feeds", includeSubfolders: false },
+    },
+    accounts: { account1: "deleg", account2: "feeds" },
+  });
+
+  assert.equal(resolveAssignment(store, { id: "account1://Inbox", accountId: "account1", accountName: "Mine" }).setId, "mail");
+  assert.equal(resolveAssignment(store, { id: "account1://Projects/A", accountId: "account1" }).setId, "parent");
+  assert.equal(resolveAssignment(store, { id: "account1://Projects/A/B", accountId: "account1" }).setId, "feeds");
+  const acct = resolveAssignment(store, { id: "account1://Sent", accountId: "account1", accountName: "Mine" });
+  assert.equal(acct.setId, "deleg");
+  assert.match(acct.reason, /inherited from account Mine/);
+  assert.equal(resolveAssignment(store, { id: "account3://Inbox", accountId: "account3" }).setId, null);
+  assert.deepEqual(ancestorFolderIds("account1://Projects/A/B"), [
+    "account1://Projects/A",
+    "account1://Projects",
+  ]);
+});
+
+await test("missing column in a set falls back to the global width; null means auto", () => {
+  const globalMap = parseGlobal("dateCol:132,correspondentCol:152,receivedCol:130");
+  const effective = effectiveWidthsMap(globalMap, { dateCol: 200, correspondentCol: null });
+  assert.equal(effective.get("dateCol"), 200);
+  assert.equal(effective.has("correspondentCol"), false);
+  assert.equal(effective.get("receivedCol"), 130);
+});
+
+await test("deleting a set removes its folder and account assignments", () => {
+  const store = normalizeStore({
+    sets: [
+      { id: "a", name: "A", widths: {} },
+      { id: "b", name: "B", widths: {} },
+    ],
+    folders: {
+      "account1://Inbox": { setId: "a", includeSubfolders: true },
+      "account1://Sent": { setId: "b", includeSubfolders: false },
+    },
+    accounts: { account1: "a", account2: "b" },
+  });
+  const next = deleteSet(store, "a");
+  assert.equal(next.sets.length, 1);
+  assert.equal(next.folders["account1://Inbox"], undefined);
+  assert.equal(next.folders["account1://Sent"].setId, "b");
+  assert.equal(next.accounts.account1, undefined);
+  assert.equal(next.accounts.account2, "b");
+});
+
+await test("rename/move remaps assignment keys including descendants", () => {
+  const store = normalizeStore({
+    sets: [{ id: "a", name: "A", widths: {} }],
+    folders: {
+      "account1://Inbox": { setId: "a", includeSubfolders: true },
+      "account1://Inbox/Sub": { setId: "a", includeSubfolders: false },
+      "account1://Inbox2": { setId: "a", includeSubfolders: false },
+    },
+    accounts: {},
+  });
+  const next = remapFolderIds(store, "account1://Inbox", "account1://Archive");
+  assert.ok(next.folders["account1://Archive"]);
+  assert.ok(next.folders["account1://Archive/Sub"]);
+  assert.equal(next.folders["account1://Inbox"], undefined);
+  assert.ok(next.folders["account1://Inbox2"]);
+});
+
+await test("drag capture writes the column into the active set", () => {
+  const store = normalizeStore({
+    sets: [{ id: "a", name: "A", widths: { dateCol: 100 } }],
+    folders: {},
+    accounts: {},
+  });
+  const next = captureDragIntoSet(store, "a", "dateCol", 188);
+  assert.equal(next.sets[0].widths.dateCol, 188);
+});
+
+await test("lifecycle: assigned folder uses its set, unassigned folder restores global, drag restores global xulstore", async () => {
+  const globalWidths = "dateCol:132,correspondentCol:152";
+  const env = loadExperimentInSandbox(globalWidths);
+  const view = createMockTreeTable([
+    { id: "subjectCol", label: "Subject", widthPx: 500 },
+    { id: "correspondentCol", label: "Correspondents", widthPx: 152 },
+    { id: "dateCol", label: "Date", widthPx: 132 },
+  ]);
+  const folder = (path, name) => ({
+    URI: "mailbox://acct" + path,
+    prettyName: name,
+    isServer: false,
+    server: {
+      type: "none",
+      hostName: "local",
+      prettyName: "Mine",
+      rootFolder: { URI: "mailbox://acct" },
+      account: { key: "account1" },
+    },
+  });
+  // filePath path derivation uses Services.io; use imap-style URI subtraction instead.
+  const imapFolder = (path, name) => ({
+    URI: "imap://acct" + path,
+    prettyName: name,
+    isServer: false,
+    server: {
+      type: "imap",
+      hostName: "imap",
+      prettyName: "Mine",
+      rootFolder: { URI: "imap://acct" },
+      account: { key: "account1" },
+    },
+  });
+
+  view.about3PaneWin.gFolder = imapFolder("/Inbox", "Inbox");
+  view.treeTable.simulateThunderbirdUpdateView(globalWidths);
+  const tab = makeTab(view.about3PaneWin, "complete");
+  env.createMailWindow([tab]);
+  const ext = new env.ColWidthClass({});
+  ext.onStartup();
+  const api = ext.getAPI({}).colWidth;
+
+  await api.setConfig({
+    sets: [{ id: "deleg", name: "Delegated", widths: { dateCol: 210, correspondentCol: null } }],
+    folders: {},
+    accounts: { account1: "deleg" },
+  });
+
+  assert.equal(view.treeTable.getCell("dateCol").style.getPropertyValue("--dateColSplitter-width"), "210px");
+  assert.equal(view.treeTable.getCell("correspondentCol").style.getPropertyValue("--correspondentColSplitter-width"), "");
+  assert.equal(env.getStoredWidths(), globalWidths);
+
+  // Switch to an unassigned account folder.
+  view.about3PaneWin.gFolder = {
+    ...imapFolder("/Inbox", "Inbox"),
+    server: {
+      type: "imap",
+      hostName: "imap",
+      prettyName: "Other",
+      rootFolder: { URI: "imap://acct" },
+      account: { key: "account9" },
+    },
+  };
+  view.treeTable.simulateThunderbirdUpdateView(globalWidths);
+  await Promise.resolve();
+  await Promise.resolve();
+  await api.refresh();
+  assert.equal(view.treeTable.getCell("dateCol").style.getPropertyValue("--dateColSplitter-width"), "132px");
+  assert.equal(view.treeTable.getCell("correspondentCol").style.getPropertyValue("--correspondentColSplitter-width"), "152px");
+  assert.equal(env.getStoredWidths(), globalWidths);
+
+  // Back to assigned account and drag Date.
+  view.about3PaneWin.gFolder = imapFolder("/Inbox", "Inbox");
+  await api.refresh();
+  view.treeTable.dispatch("pointerdown", { target: { closest: () => ({}) } });
+  // Betterbird's column-resized listener writes the dragged width into global xulstore first.
+  view.treeTable.addEventListener("column-resized", () => {
+    env.setStoredWidths("dateCol:240,correspondentCol:152");
+  });
+  view.treeTable.dispatch("column-resized", {
+    detail: { column: "dateCol", splitter: { width: 240 } },
+  });
+  assert.equal(env.getStoredWidths(), "dateCol:240,correspondentCol:152");
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(env.getStoredWidths(), globalWidths);
+  assert.equal(view.treeTable.getCell("dateCol").style.getPropertyValue("--dateColSplitter-width"), "240px");
+
+  ext.onShutdown(false);
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

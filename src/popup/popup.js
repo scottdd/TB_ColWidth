@@ -3,7 +3,22 @@ import {
   MAX_WIDTH_PX,
   validateWidthInput,
   mergeColumnEdits,
+  parseWidthsString,
 } from "../lib/widths.js";
+import {
+  SETS_STORAGE_KEY,
+  normalizeStore,
+  findSet,
+  resolveAssignment,
+  effectiveWidthsMap,
+  mergeSetEdits,
+  createSet,
+  renameSet,
+  deleteSet,
+  countAssignments,
+  assignSet,
+  snapshotVisibleWidths,
+} from "../lib/sets.js";
 
 export const BACKUP_STORAGE_KEY = "lastWidthsBackup";
 
@@ -11,7 +26,7 @@ export const BACKUP_STORAGE_KEY = "lastWidthsBackup";
  * Create the popup controller bound to a document and WebExtension browser API.
  * Exported so automated tests can exercise the controller against a mock DOM.
  */
-export function createPopupController(doc, api, closeWindow) {
+export function createPopupController(doc, api, closeWindow, promptFn, confirmFn) {
   const folderBadge = doc.getElementById("folder-badge");
   const noticeEl = doc.getElementById("notice");
   const formEl = doc.getElementById("columns-form");
@@ -21,9 +36,22 @@ export function createPopupController(doc, api, closeWindow) {
   const btnUndo = doc.getElementById("btn-undo");
   const btnCancel = doc.getElementById("btn-cancel");
   const btnApply = doc.getElementById("btn-apply");
+  const activeSetEl = doc.getElementById("active-set");
+  const setSelect = doc.getElementById("set-select");
+  const assignSelect = doc.getElementById("assign-select");
+  const btnSaveAs = doc.getElementById("btn-save-as");
+  const btnAssign = doc.getElementById("btn-assign");
+  const btnRename = doc.getElementById("btn-rename");
+  const btnDelete = doc.getElementById("btn-delete");
+
+  const ask = promptFn || ((message, value) => (typeof prompt === "function" ? prompt(message, value) : null));
+  const confirmAsk = confirmFn || ((message) => (typeof confirm === "function" ? confirm(message) : false));
 
   let state = null;
   let rows = [];
+  let store = normalizeStore(null);
+  let editTarget = "global";
+  let editTargetInitialized = false;
 
   function setStatus(message, kind = "") {
     statusEl.textContent = message;
@@ -40,15 +68,71 @@ export function createPopupController(doc, api, closeWindow) {
     noticeEl.hidden = true;
   }
 
+  async function readStore() {
+    const stored = await api.storage.local.get(SETS_STORAGE_KEY);
+    store = normalizeStore(stored?.[SETS_STORAGE_KEY]);
+    return store;
+  }
+
+  async function writeStore(next) {
+    store = normalizeStore(next);
+    await api.storage.local.set({ [SETS_STORAGE_KEY]: store });
+    if (api.colWidth.setConfig) {
+      await api.colWidth.setConfig(store);
+    }
+  }
+
   async function refreshUndoButton() {
     const stored = await api.storage.local.get(BACKUP_STORAGE_KEY);
-    const hasBackup = typeof stored?.[BACKUP_STORAGE_KEY] === "string";
+    const backup = stored?.[BACKUP_STORAGE_KEY];
+    const hasBackup = typeof backup === "string" || (backup && typeof backup === "object");
     btnUndo.disabled = !hasBackup;
+  }
+
+  function fillSelect(select, options, value) {
+    if (!select) return;
+    select.textContent = "";
+    for (const opt of options) {
+      const el = doc.createElement("option");
+      el.value = opt.value;
+      el.textContent = opt.label;
+      select.appendChild(el);
+    }
+    select.value = value;
+  }
+
+  function renderSetControls() {
+    if (!setSelect) return;
+    const options = [{ value: "global", label: "Global default" }].concat(
+      store.sets.map((s) => ({ value: s.id, label: s.name }))
+    );
+    if (editTarget !== "global" && !findSet(store, editTarget)) {
+      editTarget = "global";
+    }
+    fillSelect(setSelect, options, editTarget);
+    const editingSet = editTarget !== "global";
+    if (btnRename) btnRename.disabled = !editingSet;
+    if (btnDelete) btnDelete.disabled = !editingSet;
+    if (btnAssign) btnAssign.disabled = !state?.folder?.id;
+  }
+
+  function renderActiveLine() {
+    if (!activeSetEl) return;
+    const resolved = resolveAssignment(store, state?.folder);
+    activeSetEl.textContent = `Active: ${resolved.reason}`;
+  }
+
+  function widthsForEditTarget() {
+    const globalMap = parseWidthsString(state?.widthsString || "");
+    if (editTarget === "global") return { map: globalMap, setWidths: null };
+    const set = findSet(store, editTarget);
+    return { map: effectiveWidthsMap(globalMap, set?.widths), setWidths: set?.widths || {} };
   }
 
   function renderColumns(columns) {
     listEl.textContent = "";
     rows = [];
+    const { map, setWidths } = widthsForEditTarget();
 
     for (const col of columns) {
       const rowEl = doc.createElement("div");
@@ -71,11 +155,21 @@ export function createPopupController(doc, api, closeWindow) {
         nameWrap.appendChild(tag);
       }
 
+      // For a set, a missing key shows the global value; an explicit null is auto.
+      let savedPx = null;
+      if (editTarget === "global") {
+        savedPx = col.savedPx;
+      } else if (setWidths && Object.prototype.hasOwnProperty.call(setWidths, col.id)) {
+        savedPx = setWidths[col.id] === null ? null : setWidths[col.id];
+      } else {
+        savedPx = map.has(col.id) ? map.get(col.id) : null;
+      }
+
       const checkLabel = doc.createElement("label");
       checkLabel.className = "col-check";
       const checkbox = doc.createElement("input");
       checkbox.type = "checkbox";
-      checkbox.checked = col.savedPx !== null;
+      checkbox.checked = savedPx !== null && savedPx !== undefined;
       const checkText = doc.createElement("span");
       checkText.textContent = "Set width";
       checkLabel.appendChild(checkbox);
@@ -90,7 +184,7 @@ export function createPopupController(doc, api, closeWindow) {
       pxInput.max = String(MAX_WIDTH_PX);
       pxInput.step = "1";
       pxInput.value = String(
-        col.savedPx !== null ? col.savedPx : col.currentPx || 120
+        savedPx !== null && savedPx !== undefined ? savedPx : col.currentPx || 120
       );
       pxInput.disabled = !checkbox.checked;
       pxInput.setAttribute("aria-label", `${col.label} width in pixels`);
@@ -128,6 +222,7 @@ export function createPopupController(doc, api, closeWindow) {
     setStatus("");
     hideNotice();
     await refreshUndoButton();
+    await readStore();
 
     state = await api.colWidth.getState();
 
@@ -137,6 +232,15 @@ export function createPopupController(doc, api, closeWindow) {
     } else {
       folderBadge.hidden = true;
     }
+
+    if (!editTargetInitialized) {
+      const resolved = resolveAssignment(store, state.folder);
+      editTarget = resolved.setId || "global";
+      editTargetInitialized = true;
+    }
+
+    renderActiveLine();
+    renderSetControls();
 
     if (!state.ok) {
       showNotice("Open a mail folder tab in Table View to edit column widths.");
@@ -164,6 +268,24 @@ export function createPopupController(doc, api, closeWindow) {
     return state;
   }
 
+  function collectEdits() {
+    const edits = [];
+    for (const row of rows) {
+      if (row.checkbox.checked) {
+        const check = validateWidthInput(row.pxInput.value);
+        if (!check.valid) {
+          row.pxInput.classList.add("invalid");
+          setStatus(`${row.col.label}: ${check.error}`, "error");
+          return null;
+        }
+        edits.push({ id: row.col.id, fixed: true, width: check.value });
+      } else {
+        edits.push({ id: row.col.id, fixed: false });
+      }
+    }
+    return edits;
+  }
+
   function handleResetAll() {
     for (const row of rows) {
       row.checkbox.checked = false;
@@ -177,38 +299,54 @@ export function createPopupController(doc, api, closeWindow) {
     if (event) event.preventDefault();
     if (!state || !state.ok) return false;
 
-    const edits = [];
-    for (const row of rows) {
-      if (row.checkbox.checked) {
-        const check = validateWidthInput(row.pxInput.value);
-        if (!check.valid) {
-          row.pxInput.classList.add("invalid");
-          setStatus(`${row.col.label}: ${check.error}`, "error");
-          return false;
-        }
-        edits.push({ id: row.col.id, fixed: true, width: check.value });
-      } else {
-        edits.push({ id: row.col.id, fixed: false });
-      }
+    const edits = collectEdits();
+    if (!edits) return false;
+
+    if (editTarget === "global") {
+      const previousWidths = state.widthsString || "";
+      const merged = mergeColumnEdits(previousWidths, edits);
+      // Keep the 0.1.x string backup shape for global widths.
+      await api.storage.local.set({ [BACKUP_STORAGE_KEY]: previousWidths });
+      await api.colWidth.applyWidths(merged.widthsString);
+      await load();
+      setStatus("Widths applied.", "success");
+      return true;
     }
 
-    const previousWidths = state.widthsString || "";
-    const merged = mergeColumnEdits(previousWidths, edits);
-
-    await api.storage.local.set({ [BACKUP_STORAGE_KEY]: previousWidths });
-    await api.colWidth.applyWidths(merged.widthsString);
+    const set = findSet(store, editTarget);
+    if (!set) {
+      setStatus("That width set no longer exists.", "error");
+      return false;
+    }
+    const previous = { ...(set.widths || {}) };
+    const next = normalizeStore(store);
+    const target = findSet(next, editTarget);
+    target.widths = mergeSetEdits(target.widths, edits);
+    await api.storage.local.set({
+      [BACKUP_STORAGE_KEY]: { kind: "set", setId: editTarget, widths: previous },
+    });
+    await writeStore(next);
     await load();
-    setStatus("Widths applied.", "success");
+    setStatus("Width set applied.", "success");
     return true;
   }
 
   async function handleUndo() {
     const stored = await api.storage.local.get(BACKUP_STORAGE_KEY);
-    if (typeof stored?.[BACKUP_STORAGE_KEY] !== "string") {
+    const backup = stored?.[BACKUP_STORAGE_KEY];
+    if (typeof backup === "string") {
+      await api.colWidth.applyWidths(backup);
+    } else if (backup && backup.kind === "global" && typeof backup.widths === "string") {
+      await api.colWidth.applyWidths(backup.widths);
+    } else if (backup && backup.kind === "set" && backup.setId) {
+      const next = normalizeStore(store);
+      const set = findSet(next, backup.setId);
+      if (!set) return false;
+      set.widths = backup.widths && typeof backup.widths === "object" ? backup.widths : {};
+      await writeStore(next);
+    } else {
       return false;
     }
-    const backup = stored[BACKUP_STORAGE_KEY];
-    await api.colWidth.applyWidths(backup);
     await api.storage.local.remove(BACKUP_STORAGE_KEY);
     await load();
     setStatus("Restored previous widths.", "success");
@@ -221,10 +359,100 @@ export function createPopupController(doc, api, closeWindow) {
     }
   }
 
+  async function handleSetChange() {
+    if (!setSelect) return;
+    editTarget = setSelect.value || "global";
+    if (state?.ok && !state.isCardsView) renderColumns(state.columns);
+    renderSetControls();
+  }
+
+  async function handleSaveAs() {
+    if (!state?.ok) return false;
+    const name = ask("Name for the new width set", "Mail");
+    if (!name || !String(name).trim()) return false;
+    const globalMap = parseWidthsString(state.widthsString || "");
+    const resolved = resolveAssignment(store, state.folder);
+    const active = resolved.setId ? findSet(store, resolved.setId) : null;
+    const effective = effectiveWidthsMap(globalMap, active?.widths);
+    const widths = snapshotVisibleWidths(state.columns, effective);
+    const created = createSet(store, String(name).trim(), widths);
+    await writeStore(created.store);
+    editTarget = created.setId;
+    await load();
+    setStatus(`Created set "${String(name).trim()}". Assign it to a folder or account.`, "success");
+    return true;
+  }
+
+  async function handleAssign() {
+    if (!state?.folder?.id || !assignSelect) return false;
+    const mode = assignSelect.value;
+    if (mode === "remove") {
+      const resolved = resolveAssignment(store, state.folder);
+      let next = store;
+      let message = "No assignment to remove.";
+      if (store.folders[state.folder.id]) {
+        next = assignSet(store, state.folder, null, "remove");
+        message = "Removed this folder's assignment.";
+      } else if (resolved.source === "account") {
+        next = assignSet(store, state.folder, null, "remove-account");
+        message = "Removed this account's assignment.";
+      } else if (resolved.source === "ancestor" && resolved.ancestorId) {
+        next = assignSet(store, { id: resolved.ancestorId }, null, "remove");
+        message = "Removed the parent folder's subfolder assignment.";
+      }
+      await writeStore(next);
+      await load();
+      setStatus(message, "success");
+      return true;
+    }
+    if (editTarget === "global") {
+      setStatus("Select a width set before assigning.", "error");
+      return false;
+    }
+    const next = assignSet(store, state.folder, editTarget, mode);
+    await writeStore(next);
+    await load();
+    setStatus("Assignment saved.", "success");
+    return true;
+  }
+
+  async function handleRename() {
+    if (editTarget === "global") return false;
+    const set = findSet(store, editTarget);
+    if (!set) return false;
+    const name = ask("Rename width set", set.name);
+    if (!name || !String(name).trim()) return false;
+    await writeStore(renameSet(store, editTarget, String(name).trim()));
+    await load();
+    setStatus("Set renamed.", "success");
+    return true;
+  }
+
+  async function handleDelete() {
+    if (editTarget === "global") return false;
+    const set = findSet(store, editTarget);
+    if (!set) return false;
+    const n = countAssignments(store, editTarget);
+    const ok = confirmAsk(
+      `Delete "${set.name}"? ${n} assignment${n === 1 ? "" : "s"} will be removed.`
+    );
+    if (!ok) return false;
+    await writeStore(deleteSet(store, editTarget));
+    editTarget = "global";
+    await load();
+    setStatus("Set deleted.", "success");
+    return true;
+  }
+
   btnReset.addEventListener("click", handleResetAll);
   btnUndo.addEventListener("click", handleUndo);
   btnCancel.addEventListener("click", handleCancel);
   formEl.addEventListener("submit", handleApply);
+  if (setSelect) setSelect.addEventListener("change", handleSetChange);
+  if (btnSaveAs) btnSaveAs.addEventListener("click", handleSaveAs);
+  if (btnAssign) btnAssign.addEventListener("click", handleAssign);
+  if (btnRename) btnRename.addEventListener("click", handleRename);
+  if (btnDelete) btnDelete.addEventListener("click", handleDelete);
 
   return {
     load,
@@ -232,7 +460,13 @@ export function createPopupController(doc, api, closeWindow) {
     handleApply,
     handleUndo,
     handleCancel,
+    handleSaveAs,
+    handleAssign,
+    handleRename,
+    handleDelete,
+    handleSetChange,
     getRows: () => rows,
+    getEditTarget: () => editTarget,
   };
 }
 

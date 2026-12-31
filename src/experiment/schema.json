@@ -7,19 +7,53 @@
         "name": "getState",
         "type": "function",
         "async": true,
-        "description": "Return the visible resizable columns in the active about:3pane message list and the current global widths string.",
+        "description": "Return the visible columns, global widths string, displayed folder identity, and the resolved width set.",
         "parameters": []
       },
       {
         "name": "applyWidths",
         "type": "function",
         "async": true,
-        "description": "Persist the global widths string in xulstore and apply column widths live across open 3-pane tabs.",
+        "description": "Persist the global widths string in xulstore and re-apply effective widths live across open 3-pane tabs.",
         "parameters": [
           {
             "name": "widthsString",
             "type": "string",
             "description": "Serialized global widths string (e.g. 'dateCol:132,correspondentCol:152'), or empty string to clear."
+          }
+        ]
+      },
+      {
+        "name": "setConfig",
+        "type": "function",
+        "async": true,
+        "description": "Replace the in-memory named width sets and assignments, then re-apply effective widths.",
+        "parameters": [
+          {
+            "name": "config",
+            "type": "object",
+            "additionalProperties": true
+          }
+        ]
+      },
+      {
+        "name": "refresh",
+        "type": "function",
+        "async": true,
+        "description": "Re-apply effective widths for every open 3-pane tab from the current folder and stored sets.",
+        "parameters": []
+      }
+    ],
+    "events": [
+      {
+        "name": "onSetDrag",
+        "type": "function",
+        "description": "Fired after a divider drag was saved into the active width set and the global xulstore value was restored.",
+        "parameters": [
+          {
+            "name": "info",
+            "type": "object",
+            "additionalProperties": true
           }
         ]
       }

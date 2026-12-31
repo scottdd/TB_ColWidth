@@ -1,22 +1,22 @@
-# Roadmap (Potential v2+ Features)
+# Roadmap
 
-The items below are **ideas for future versions, not commitments**.
+## Done in 0.2.0
 
-## Emulated per-folder widths (named width sets)
+### Named width sets
 
-Mozilla tracks native per-folder column widths as an open feature request ([Bug 1930058](https://bugzilla.mozilla.org/show_bug.cgi?id=1930058)). Until Thunderbird/Betterbird supports that natively, a future version could emulate it:
+Mozilla tracks native per-folder column widths as an open feature request ([Bug 1930058](https://bugzilla.mozilla.org/show_bug.cgi?id=1930058)). TB_ColWidth 0.2.0 emulates per-folder widths with named sets that the user assigns to a folder, a folder and its subfolders, or an account. Unassigned folders keep Betterbird's global widths.
 
-- Save named width sets (for example, **Mail** and **Feeds**).
-- Assign a width set to a folder, folder type (e.g. RSS feeds vs IMAP/local mail), or account.
-- Watch folder selection changes in `about:3pane` and automatically apply the matching width set when switching folders.
+## Potential later features
+
+The items below are **ideas, not commitments**.
 
 ## Import and export of width sets
 
 - Export saved width sets (or the current `xulstore` widths string) to JSON and import them on another machine or profile.
 
-## Per-account and per-folder-type defaults
+## Per-folder-type defaults
 
-- Define default width sets by account or folder type (Inbox, Sent, Feeds, News) so new folders inherit a sensible layout automatically.
+- Optionally offer defaults by folder type (Inbox, Sent, Feeds, News). Account assignment already covers per-account defaults.
 
 ## Keyboard-accessible column resizing
 

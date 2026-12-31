@@ -264,3 +264,40 @@ h1 {
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
 }
+
+.active-set {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.sets-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.sets-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sets-label {
+  width: 62px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.sets-select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 12.5px;
+}
