@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>TB_ColWidth</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="title-row">
+      <h1>Column Widths</h1>
+      <span id="folder-badge" class="folder-badge" hidden></span>
+    </div>
+    <p class="subtitle">Widths apply globally to all folders. Unchecked columns auto-size.</p>
+  </header>
+
+  <main id="content" class="content">
+    <div id="notice" class="notice" hidden></div>
+    <form id="columns-form" class="columns-form" novalidate>
+      <div id="column-list" class="column-list" role="list"></div>
+
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+
+      <footer class="actions">
+        <div class="actions-left">
+          <button type="button" id="btn-reset" class="btn btn-secondary" title="Uncheck all visible columns so they auto-size">Reset all</button>
+          <button type="button" id="btn-undo" class="btn btn-secondary" disabled title="Restore the widths saved before the last Apply">Undo</button>
+        </div>
+        <div class="actions-right">
+          <button type="button" id="btn-cancel" class="btn btn-secondary">Cancel</button>
+          <button type="submit" id="btn-apply" class="btn btn-primary">Apply</button>
+        </div>
+      </footer>
+    </form>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,50 @@
+{
+  "manifest_version": 2,
+  "name": "TB_ColWidth",
+  "description": "Edit Thunderbird and Betterbird message-list column widths in pixels, or uncheck a column to let it auto-size.",
+  "version": "0.1.0",
+  "author": "Scott Dowlen",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "tb_colwidth@dowlen.net",
+      "strict_min_version": "128.0",
+      "strict_max_version": "160.*"
+    }
+  },
+  "browser_action": {
+    "allowed_spaces": [
+      "mail"
+    ],
+    "default_popup": "popup/popup.html",
+    "default_title": "TB_ColWidth — Edit Column Widths",
+    "default_icon": {
+      "16": "images/icon-16.png",
+      "32": "images/icon-32.png",
+      "64": "images/icon-64.png"
+    }
+  },
+  "permissions": [
+    "storage"
+  ],
+  "experiment_apis": {
+    "colWidth": {
+      "schema": "experiment/schema.json",
+      "parent": {
+        "scopes": [
+          "addon_parent"
+        ],
+        "paths": [
+          [
+            "colWidth"
+          ]
+        ],
+        "script": "experiment/colwidth_api.js"
+      }
+    }
+  },
+  "icons": {
+    "16": "images/icon-16.png",
+    "32": "images/icon-32.png",
+    "64": "images/icon-64.png"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "tb-colwidth",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Thunderbird/Betterbird add-on for editing message-list column widths.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node test/run-tests.js",
+    "build": "bash scripts/build-xpi.sh"
+  }
+}

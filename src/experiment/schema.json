@@ -1,0 +1,28 @@
+[
+  {
+    "namespace": "colWidth",
+    "description": "Experiment API for reading and updating Thunderbird/Betterbird 3-pane thread tree column widths.",
+    "functions": [
+      {
+        "name": "getState",
+        "type": "function",
+        "async": true,
+        "description": "Return the visible resizable columns in the active about:3pane message list and the current global widths string.",
+        "parameters": []
+      },
+      {
+        "name": "applyWidths",
+        "type": "function",
+        "async": true,
+        "description": "Persist the global widths string in xulstore and apply column widths live across open 3-pane tabs.",
+        "parameters": [
+          {
+            "name": "widthsString",
+            "type": "string",
+            "description": "Serialized global widths string (e.g. 'dateCol:132,correspondentCol:152'), or empty string to clear."
+          }
+        ]
+      }
+    ]
+  }
+]

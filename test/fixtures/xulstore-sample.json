@@ -1,0 +1,7 @@
+{
+  "chrome://messenger/content/messenger.xhtml": {
+    "columns": {
+      "widths": "subjectCol:489,dateCol:132,correspondentCol:152,receivedCol:130"
+    }
+  }
+}
