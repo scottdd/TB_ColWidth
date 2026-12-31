@@ -4,6 +4,12 @@
 var { XULStoreUtils } = ChromeUtils.importESModule(
   "resource:///modules/XULStoreUtils.sys.mjs"
 );
+var { ExtensionSupport } = ChromeUtils.importESModule(
+  "resource:///modules/ExtensionSupport.sys.mjs"
+);
+
+const WINDOW_LISTENER_ID = "tb_colwidth@dowlen.net";
+const APPLIED_ATTR = "data-tb-colwidth-applied";
 
 /**
  * Parse "colId:px,colId:px" into a Map<string, number>.
@@ -25,6 +31,11 @@ function parseWidths(raw) {
     }
   }
   return map;
+}
+
+function getSavedWidthsMap() {
+  const raw = XULStoreUtils.getValue("messenger", "columns", "widths") || "";
+  return parseWidths(raw);
 }
 
 /**
@@ -66,11 +77,20 @@ function getAllAbout3PaneWindows() {
   return results;
 }
 
+function getTreeTable(about3Pane) {
+  return (
+    about3Pane?.threadPane?.treeTable ||
+    about3Pane?.document?.getElementById("threadTree") ||
+    null
+  );
+}
+
 /**
  * Apply the saved widths map live to a single about:3pane treeTable.
- * Sets or removes --<colId>Splitter-width on each header cell. Also updates inline
- * width on the rightmost column because TreeViewTable.#updateView clears it when
- * horizontal scroll is off.
+ * TreeViewTable.#updateView() sets resizable=false on lastResizableColumn when
+ * horizontal scroll is off, which clears inline width (tree-view.mjs:2840) so
+ * restoreColumnsWidths()'s --<colId>Splitter-width has no effect. Setting both
+ * the CSS variable and inline width ensures saved widths are honored everywhere.
  */
 function applyWidthsToTreeTable(treeTable, savedMap) {
   if (!treeTable) return;
@@ -88,12 +108,29 @@ function applyWidthsToTreeTable(treeTable, savedMap) {
       if (!cell.id || cell.dataset.type === "icon") continue;
       const varName = `--${cell.id}Splitter-width`;
       if (savedMap.has(cell.id)) {
-        cell.style.setProperty(varName, `${savedMap.get(cell.id)}px`);
-        cell.style.setProperty("width", `var(${varName})`);
-      } else {
-        cell.style.removeProperty(varName);
+        const pxValue = `${savedMap.get(cell.id)}px`;
+        const widthExpr = `var(${varName})`;
+        if (cell.style.getPropertyValue(varName) !== pxValue) {
+          cell.style.setProperty(varName, pxValue);
+        }
+        if (cell.style.getPropertyValue("width") !== widthExpr) {
+          cell.style.setProperty("width", widthExpr);
+        }
+        // Mark cells where we had to supply inline width over Thunderbird's resizable=false.
         if (cell.dataset.resizable === "false") {
-          cell.style.removeProperty("width");
+          cell.setAttribute(APPLIED_ATTR, "true");
+        } else {
+          cell.removeAttribute(APPLIED_ATTR);
+        }
+      } else {
+        if (cell.style.getPropertyValue(varName)) {
+          cell.style.removeProperty(varName);
+        }
+        if (cell.dataset.resizable === "false" || cell.hasAttribute(APPLIED_ATTR)) {
+          if (cell.style.getPropertyValue("width")) {
+            cell.style.removeProperty("width");
+          }
+          cell.removeAttribute(APPLIED_ATTR);
         }
       }
     }
@@ -104,7 +141,235 @@ function applyWidthsToTreeTable(treeTable, savedMap) {
   }
 }
 
+/**
+ * Remove inline width overrides that this extension added to non-resizable cells,
+ * used when the extension is disabled or uninstalled.
+ */
+function revertAppliedWidths(treeTable) {
+  if (!treeTable) return;
+  const cells = treeTable.querySelectorAll(`th[${APPLIED_ATTR}="true"]`);
+  for (const cell of cells) {
+    if (cell.dataset.resizable === "false") {
+      cell.style.removeProperty("width");
+    }
+    cell.removeAttribute(APPLIED_ATTR);
+  }
+}
+
 var colWidth = class extends ExtensionCommon.ExtensionAPI {
+  constructor(extension) {
+    super(extension);
+    this._windows = new Map();
+    this._tabCleanups = new Map();
+    this._started = false;
+  }
+
+  onStartup() {
+    if (this._started) return;
+    this._started = true;
+
+    ExtensionSupport.registerWindowListener(WINDOW_LISTENER_ID, {
+      chromeURLs: ["chrome://messenger/content/messenger.xhtml"],
+      onLoadWindow: (win) => {
+        this._attachMailWindow(win);
+      },
+      onUnloadWindow: (win) => {
+        this._detachMailWindow(win, false);
+      },
+    });
+  }
+
+  onShutdown(isAppShutdown) {
+    if (!this._started) return;
+    this._started = false;
+
+    try {
+      ExtensionSupport.unregisterWindowListener(WINDOW_LISTENER_ID);
+    } catch (_) {
+      // Ignore if already unregistered.
+    }
+
+    const shouldRevertStyles = !isAppShutdown;
+    for (const win of Array.from(this._windows.keys())) {
+      this._detachMailWindow(win, shouldRevertStyles);
+    }
+    this._windows.clear();
+    this._tabCleanups.clear();
+  }
+
+  _attachMailWindow(win) {
+    if (!win || this._windows.has(win)) return;
+    const tabmail = win.document.getElementById("tabmail");
+    if (!tabmail) return;
+
+    const tabMonitor = {
+      monitorName: "tb_colwidth",
+      onTabTitleChanged: () => {},
+      onTabSwitched: (tab) => {
+        if (tab?.mode?.name === "mail3PaneTab") {
+          this._attachTab(tab);
+        }
+      },
+      onTabOpened: (tab) => {
+        if (tab?.mode?.name === "mail3PaneTab") {
+          this._attachTab(tab);
+        }
+      },
+      onTabClosing: (tab) => {
+        this._detachTab(tab, false);
+      },
+      onTabPersist: () => {},
+      onTabRestored: (tab) => {
+        if (tab?.mode?.name === "mail3PaneTab") {
+          this._attachTab(tab);
+        }
+      },
+    };
+
+    const attachedTabs = new Set();
+    this._windows.set(win, { tabmail, tabMonitor, attachedTabs });
+
+    if (typeof tabmail.registerTabMonitor === "function") {
+      tabmail.registerTabMonitor(tabMonitor);
+    }
+
+    for (const tab of tabmail.tabInfo || []) {
+      if (tab?.mode?.name === "mail3PaneTab") {
+        this._attachTab(tab);
+      }
+    }
+  }
+
+  _detachMailWindow(win, revertStyles) {
+    const entry = this._windows.get(win);
+    if (!entry) return;
+    this._windows.delete(win);
+
+    try {
+      if (typeof entry.tabmail.unregisterTabMonitor === "function") {
+        entry.tabmail.unregisterTabMonitor(entry.tabMonitor);
+      }
+    } catch (_) {
+      // Window may already be tearing down.
+    }
+
+    for (const tab of Array.from(entry.attachedTabs)) {
+      this._detachTab(tab, revertStyles);
+    }
+    entry.attachedTabs.clear();
+  }
+
+  _attachTab(tab) {
+    if (!tab || this._tabCleanups.has(tab)) return;
+    const browser = tab.chromeBrowser;
+    if (!browser) return;
+
+    for (const entry of this._windows.values()) {
+      if (entry.tabmail?.tabInfo?.includes(tab)) {
+        entry.attachedTabs.add(tab);
+      }
+    }
+
+    const state = {
+      observer: null,
+      treeTable: null,
+      about3Pane: null,
+      onLoad: null,
+      onUnload: null,
+      applying: false,
+    };
+
+    const wireAbout3Pane = () => {
+      const about3Pane = browser.contentWindow;
+      const treeTable = getTreeTable(about3Pane);
+      if (!about3Pane || !treeTable) return false;
+
+      state.about3Pane = about3Pane;
+      state.treeTable = treeTable;
+
+      const reapply = () => {
+        if (state.applying) return;
+        state.applying = true;
+        try {
+          applyWidthsToTreeTable(treeTable, getSavedWidthsMap());
+        } finally {
+          // Discard mutations caused by our own style writes before re-arming.
+          if (state.observer && typeof state.observer.takeRecords === "function") {
+            state.observer.takeRecords();
+          }
+          state.applying = false;
+        }
+      };
+
+      // Apply immediately for already-rendered columns.
+      reapply();
+
+      // Observe header rebuilds (setColumns) and #updateView attribute changes.
+      const ObserverCtor = about3Pane.MutationObserver || globalThis.MutationObserver;
+      if (ObserverCtor) {
+        const target = treeTable.querySelector("thead") || treeTable;
+        state.observer = new ObserverCtor(() => {
+          reapply();
+        });
+        state.observer.observe(target, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["data-resizable", "hidden", "style"],
+        });
+      }
+
+      state.onUnload = () => {
+        this._detachTab(tab, false);
+      };
+      about3Pane.addEventListener("unload", state.onUnload, { once: true });
+      return true;
+    };
+
+    this._tabCleanups.set(tab, state);
+
+    if (
+      browser.contentDocument?.readyState === "complete" &&
+      wireAbout3Pane()
+    ) {
+      return;
+    }
+
+    // Tab's about:3pane is still loading; wire up as soon as load fires.
+    state.onLoad = () => {
+      state.onLoad = null;
+      wireAbout3Pane();
+    };
+    browser.addEventListener("load", state.onLoad, { capture: true, once: true });
+  }
+
+  _detachTab(tab, revertStyles) {
+    const state = this._tabCleanups.get(tab);
+    if (!state) return;
+    this._tabCleanups.delete(tab);
+
+    if (state.onLoad && tab.chromeBrowser) {
+      try {
+        tab.chromeBrowser.removeEventListener("load", state.onLoad, { capture: true });
+      } catch (_) {}
+    }
+    if (state.onUnload && state.about3Pane) {
+      try {
+        state.about3Pane.removeEventListener("unload", state.onUnload);
+      } catch (_) {}
+    }
+    if (state.observer) {
+      try {
+        state.observer.disconnect();
+      } catch (_) {}
+    }
+    if (revertStyles && state.treeTable) {
+      try {
+        revertAppliedWidths(state.treeTable);
+      } catch (_) {}
+    }
+  }
+
   getAPI() {
     return {
       colWidth: {
@@ -125,9 +390,7 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
             };
           }
 
-          const treeTable =
-            about3Pane.threadPane?.treeTable ||
-            about3Pane.document.getElementById("threadTree");
+          const treeTable = getTreeTable(about3Pane);
           if (!treeTable) {
             return {
               ok: false,
@@ -195,9 +458,7 @@ var colWidth = class extends ExtensionCommon.ExtensionAPI {
           const savedMap = parseWidths(normalized);
           let updatedTabs = 0;
           for (const about3Pane of getAllAbout3PaneWindows()) {
-            const treeTable =
-              about3Pane.threadPane?.treeTable ||
-              about3Pane.document.getElementById("threadTree");
+            const treeTable = getTreeTable(about3Pane);
             if (treeTable) {
               applyWidthsToTreeTable(treeTable, savedMap);
               updatedTabs += 1;

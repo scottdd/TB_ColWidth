@@ -4,11 +4,11 @@
 
 ```
 src/
-  manifest.json             # MV2 manifest with Experiment API and gecko version bounds
+  manifest.json             # MV2 manifest with Experiment API (events: ["startup"]) and gecko version bounds
   lib/widths.js             # Pure parse/serialize/validate/merge logic (ESM, zero deps)
   experiment/
     schema.json             # WebExtension Experiment schema for browser.colWidth
-    colwidth_api.js         # Experiment implementation (XULStoreUtils + about:3pane DOM)
+    colwidth_api.js         # Experiment implementation (XULStoreUtils, ExtensionSupport, MutationObserver)
   popup/
     popup.html              # Toolbar popup markup
     popup.css               # Dark-default theme with prefers-color-scheme: light
@@ -18,7 +18,7 @@ scripts/
   build-xpi.sh              # Packages src/ into dist/tb_colwidth-<version>-tb.xpi
 test/
   fixtures/xulstore-sample.json
-  run-tests.js              # Pure Node test suite (widths logic, popup DOM, XPI check)
+  run-tests.js              # Pure Node test suite (widths logic, popup DOM, experiment VM, XPI check)
 docs/
   ROADMAP.md                # Potential v2+ feature ideas
 ```
@@ -31,25 +31,35 @@ Checked directly against Mozilla Mercurial sources for `comm-esr128`, `comm-esr1
 
 - `mail/modules/XULStoreUtils.sys.mjs`:
   `XULStoreUtils.getValue("messenger", "columns", "widths")`, `setValue(...)`, and `removeValue(...)` map `"messenger"` to `chrome://messenger/content/messenger.xhtml`.
+- `mail/modules/ExtensionSupport.sys.mjs`:
+  `ExtensionSupport.registerWindowListener` / `unregisterWindowListener` fires for already-open and newly opened `messenger.xhtml` windows.
 - `mail/base/content/widgets/tree-view.mjs`:
   `setColumnsWidths` / `restoreColumnsWidths` store widths as `"colId:px,colId:px"` and apply them via `headerCell.style.setProperty("--<colId>Splitter-width", "<px>px")` on `th[is="tree-view-table-header-cell"]`.
 - `mail/base/content/about3Pane.js`:
-  The 3-pane thread tree lives at `about3Pane.threadPane.treeTable` (DOM id `threadTree`).
+  `threadPane.updateColumns()` calls `treeTable.setColumns()` or `treeTable.updateColumns()` (both call `#updateView()`) followed by `treeTable.restoreColumnsWidths("messenger")`.
 
 ### Design notes
 
-- **Rightmost column inline `width`:** In `TreeViewTable.#updateView()`, when horizontal scroll is disabled, Thunderbird sets `headerCell.resizable = false` on `lastResizableColumn`, which executes `this.style.setProperty("width", null)`. Simply setting `--<colId>Splitter-width` on that cell would have no visual effect without also setting `width: var(--<colId>Splitter-width)`. `colwidth_api.js` sets both on Apply, and removes `width` when that column is unchecked.
-- **Forward compatibility with post-153 builds:** `comm-central` wraps `restoreColumnsWidths` with `treeTable.header.rememberColumnWidths(false/true)`. `colwidth_api.js` guards that call with a `typeof === "function"` check so it works on 128–153 and newer builds.
-- **Preserving hidden columns:** Because `xulstore.json` widths are global, `mergeColumnEdits()` only modifies or removes IDs present in the current folder's visible column list, leaving columns used by other folders (such as `receivedCol` in RSS feeds) intact.
-- **Zero dependencies:** No npm packages are used. Tests run with plain `node`, and packaging uses Python's standard library `zipfile` module.
+- **Why the rightmost resizable column (e.g. Date or Received) ignored saved widths:**
+  In `tree-view.mjs` (`TreeViewTable.#updateView`, ESR 153 lines 2175–2192), `lastResizableColumn` is found via `this.columns.findLast(c => !c.hidden && (c.resizable ?? true))`. That skips fixed icon columns like Spam (`junkStatusCol`, `resizable: false`), so Date/Received remains `lastResizableColumn` even when an icon column is placed to its right. When horizontal scroll is off, `#updateView()` sets `headerCell.resizable = false`, which runs `this.style.setProperty("width", null)` (`TreeViewTableHeaderCell.set resizable`, line 2840). `restoreColumnsWidths()` only sets `--<colId>Splitter-width`, so without an inline `width: var(--<colId>Splitter-width)` the column auto-sizes.
+- **Automatic re-apply and cleanup:**
+  `manifest.json` declares `"events": ["startup"]` so `colWidth.onStartup()` runs immediately at startup. It registers a window listener via `ExtensionSupport`, registers a `tabmail` tab monitor per mail window, and attaches a `MutationObserver` to each `about:3pane` `thead` (watching `childList`, `subtree`, and `data-resizable`/`hidden`/`style` attributes). Because `MutationObserver` callbacks run after Thunderbird's synchronous `#updateView()` + `restoreColumnsWidths()` pass, saved widths are re-applied immediately with an idempotent guard and `takeRecords()` to prevent loops. Cells where we supplied inline `width` over `resizable=false` are tagged with `data-tb-colwidth-applied="true"`, and `onShutdown(false)` (disable/uninstall) unregisters all hooks and removes those inline overrides.
+- **Why we do not force `resizable = true` on the rightmost column:**
+  `TreeViewTableHeaderCell` places its `<hr is="pane-splitter">` at `inset-inline-end: 4px` (`tree-listbox.css` line 398), where `.last-column` also renders `.button-column-picker` (line 392). Forcing `resizable = true` would collide with the column picker and window edge. Leaving the splitter disabled and applying the width via CSS `width: var(--<colId>Splitter-width)` avoids UI breakage.
+- **Forward compatibility with post-153 builds:**
+  `comm-central` wraps `restoreColumnsWidths` with `treeTable.header.rememberColumnWidths(false/true)`. `colwidth_api.js` guards that call with a `typeof === "function"` check so it works on 128–153 and newer builds.
+- **Preserving hidden columns:**
+  Because `xulstore.json` widths are global, `mergeColumnEdits()` only modifies or removes IDs present in the current folder's visible column list, leaving columns used by other folders (such as `receivedCol` in RSS feeds) intact.
+- **Zero dependencies:**
+  No npm packages are used. Tests run with plain `node`, and packaging uses Python's standard library `zipfile` module.
 
 ## Build and test
 
 ```bash
-# Build dist/tb_colwidth-0.1.0-tb.xpi
+# Build dist/tb_colwidth-0.1.1-tb.xpi
 bash scripts/build-xpi.sh
 
-# Run all unit, popup-DOM, manifest, and XPI packaging tests
+# Run all unit, popup-DOM, experiment-VM, manifest, and XPI packaging tests
 node test/run-tests.js
 ```
 

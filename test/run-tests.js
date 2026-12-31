@@ -1,11 +1,13 @@
 /**
  * Pure-Node test suite for TB_ColWidth (run as needed via `node test/run-tests.js`).
  * Covers: widths parse/serialize/merge/reset, realistic xulstore fixture, popup DOM
- * controller simulation, manifest/schema validation, syntax checks, and XPI packaging.
+ * controller simulation, experiment API VM lifecycle/re-apply simulation, manifest/schema
+ * validation, syntax checks, and XPI packaging.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -191,6 +193,317 @@ function createMockApi(initialState) {
   };
 }
 
+/* ---------- Mock Thunderbird Experiment environment for colwidth_api.js ---------- */
+
+class MockStyle {
+  constructor(onMutate) {
+    this.map = new Map();
+    this._onMutate = onMutate;
+  }
+  getPropertyValue(name) {
+    return this.map.get(name) || "";
+  }
+  setProperty(name, value) {
+    if (value === null || value === undefined || value === "") {
+      this.map.delete(name);
+    } else {
+      this.map.set(name, String(value));
+    }
+    this._onMutate("style");
+  }
+  removeProperty(name) {
+    this.map.delete(name);
+    this._onMutate("style");
+  }
+}
+
+class MockHeaderCell {
+  constructor(id, { label, icon = false, resizable = true, hidden = false, widthPx = 120 }, notify) {
+    this.id = id;
+    this.dataset = {};
+    if (icon) this.dataset.type = "icon";
+    this.dataset.resizable = String(resizable);
+    this.hidden = hidden;
+    this.offsetParent = hidden ? null : {};
+    this._widthPx = widthPx;
+    this._label = label;
+    this._attrs = new Map();
+    this._notify = notify;
+    this.style = new MockStyle((attr) => this._notify(attr));
+  }
+  querySelector(sel) {
+    if (sel === "button") return { textContent: this._label };
+    return null;
+  }
+  getBoundingClientRect() {
+    return { width: this._widthPx };
+  }
+  getAttribute(name) {
+    return this._attrs.get(name) ?? null;
+  }
+  setAttribute(name, val) {
+    this._attrs.set(name, String(val));
+  }
+  hasAttribute(name) {
+    return this._attrs.has(name);
+  }
+  removeAttribute(name) {
+    this._attrs.delete(name);
+  }
+}
+
+function createMockTreeTable(columnDefs) {
+  const observers = new Set();
+  const notify = () => {
+    for (const obs of observers) {
+      obs._trigger();
+    }
+  };
+
+  let cells = columnDefs.map((def) => new MockHeaderCell(def.id, def, notify));
+  const thead = {
+    hidden: false,
+    _observers: observers,
+  };
+
+  class MockMutationObserver {
+    constructor(cb) {
+      this._cb = cb;
+      this._connected = false;
+      this._pending = false;
+    }
+    observe(target) {
+      this._target = target;
+      this._connected = true;
+      target._observers.add(this);
+    }
+    disconnect() {
+      this._connected = false;
+      if (this._target) this._target._observers.delete(this);
+    }
+    takeRecords() {
+      this._pending = false;
+      return [];
+    }
+    _trigger() {
+      if (!this._connected || this._pending) return;
+      this._pending = true;
+      queueMicrotask(() => {
+        if (!this._connected || !this._pending) return;
+        this._pending = false;
+        this._cb([{ type: "attributes" }], this);
+      });
+    }
+  }
+
+  const treeTable = {
+    querySelector(sel) {
+      if (sel === "thead") return thead;
+      if (sel.startsWith("#")) {
+        const id = sel.slice(1);
+        return cells.find((c) => c.id === id) || null;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'th[is="tree-view-table-header-cell"]') return cells;
+      if (sel === 'th[data-tb-colwidth-applied="true"]') {
+        return cells.filter((c) => c.getAttribute("data-tb-colwidth-applied") === "true");
+      }
+      return [];
+    },
+    /**
+     * Simulate Thunderbird ESR 153 TreeViewTable.#updateView() + restoreColumnsWidths().
+     * Finds lastResizableColumn (skipping icon/non-resizable columns like junkStatusCol),
+     * clears inline width on it, and sets --<id>Splitter-width from xulstore.
+     */
+    simulateThunderbirdUpdateView(xulWidthsString) {
+      const lastResizable = [...cells]
+        .reverse()
+        .find((c) => !c.hidden && c.dataset.type !== "icon");
+      for (const cell of cells) {
+        if (cell.dataset.type === "icon") continue;
+        const isRes = cell !== lastResizable;
+        cell.dataset.resizable = String(isRes);
+        cell.style.setProperty("width", isRes ? `var(--${cell.id}Splitter-width)` : null);
+      }
+      if (xulWidthsString) {
+        for (const pair of xulWidthsString.split(",")) {
+          const [id, px] = pair.split(":");
+          const cell = cells.find((c) => c.id === id);
+          if (cell && px) {
+            cell.style.setProperty(`--${id}Splitter-width`, `${px}px`);
+          }
+        }
+      }
+    },
+    getCell(id) {
+      return cells.find((c) => c.id === id);
+    },
+    getObserverCount() {
+      return observers.size;
+    },
+  };
+
+  const listeners = new Map();
+  const about3PaneWin = {
+    gFolder: { name: "Inbox" },
+    threadPane: { treeTable },
+    document: {
+      getElementById(id) {
+        return id === "threadTree" ? treeTable : null;
+      },
+    },
+    MutationObserver: MockMutationObserver,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (!listeners.has(type)) return;
+      listeners.set(type, listeners.get(type).filter((f) => f !== fn));
+    },
+  };
+
+  return { treeTable, about3PaneWin };
+}
+
+function loadExperimentInSandbox(initialWidthsString) {
+  let storedWidths = initialWidthsString;
+  const windowListeners = new Map();
+  const mailWindows = [];
+
+  function createMailWindow(tabs) {
+    const monitors = new Set();
+    const tabmail = {
+      tabInfo: tabs,
+      currentTabInfo: tabs[0] || null,
+      registerTabMonitor(m) {
+        monitors.add(m);
+      },
+      unregisterTabMonitor(m) {
+        monitors.delete(m);
+      },
+      openTab(tab) {
+        tabs.push(tab);
+        for (const m of monitors) m.onTabOpened?.(tab);
+      },
+      getMonitorCount() {
+        return monitors.size;
+      },
+    };
+    const win = {
+      document: {
+        getElementById(id) {
+          return id === "tabmail" ? tabmail : null;
+        },
+      },
+      _tabmail: tabmail,
+    };
+    mailWindows.push(win);
+    return win;
+  }
+
+  const sandbox = {
+    Map,
+    Set,
+    Array,
+    Number,
+    Math,
+    String,
+    Boolean,
+    queueMicrotask,
+    ExtensionCommon: {
+      ExtensionAPI: class {
+        constructor(ext) {
+          this.extension = ext;
+        }
+      },
+    },
+    Services: {
+      wm: {
+        getMostRecentWindow() {
+          return mailWindows[mailWindows.length - 1] || null;
+        },
+        getEnumerator() {
+          return mailWindows;
+        },
+      },
+    },
+    ChromeUtils: {
+      importESModule(uri) {
+        if (uri === "resource:///modules/XULStoreUtils.sys.mjs") {
+          return {
+            XULStoreUtils: {
+              getValue() {
+                return storedWidths;
+              },
+              setValue(_u, _e, _a, val) {
+                storedWidths = val;
+              },
+              removeValue() {
+                storedWidths = "";
+              },
+            },
+          };
+        }
+        if (uri === "resource:///modules/ExtensionSupport.sys.mjs") {
+          return {
+            ExtensionSupport: {
+              registerWindowListener(id, hook) {
+                windowListeners.set(id, hook);
+                for (const win of mailWindows) {
+                  hook.onLoadWindow(win);
+                }
+              },
+              unregisterWindowListener(id) {
+                windowListeners.delete(id);
+              },
+            },
+          };
+        }
+        throw new Error("Unexpected module: " + uri);
+      },
+    },
+  };
+
+  const apiCode = fs.readFileSync(
+    path.join(ROOT, "src/experiment/colwidth_api.js"),
+    "utf8"
+  );
+  vm.runInNewContext(apiCode, sandbox, { filename: "colwidth_api.js" });
+
+  return {
+    ColWidthClass: sandbox.colWidth,
+    createMailWindow,
+    getStoredWidths: () => storedWidths,
+    getWindowListenerCount: () => windowListeners.size,
+  };
+}
+
+function makeTab(about3PaneWin, readyState = "complete") {
+  const listeners = new Map();
+  return {
+    mode: { name: "mail3PaneTab" },
+    chromeBrowser: {
+      contentWindow: about3PaneWin,
+      contentDocument: { readyState },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!listeners.has(type)) return;
+        listeners.set(type, listeners.get(type).filter((f) => f !== fn));
+      },
+      fireLoad() {
+        this.contentDocument.readyState = "complete";
+        for (const fn of listeners.get("load") || []) fn();
+      },
+    },
+  };
+}
+
 /* ---------- 1. Unit tests for widths.js ---------- */
 console.log("\n[1] Widths string logic");
 
@@ -232,7 +545,6 @@ await test("pre-existing xulstore fixture: unpinning subjectCol preserves hidden
     "subjectCol:489,dateCol:132,correspondentCol:152,receivedCol:130"
   );
 
-  // Mail folder shows Subject, Correspondents, Date (receivedCol is hidden, used in Feeds)
   const merged = mergeColumnEdits(existing, [
     { id: "subjectCol", fixed: false },
     { id: "correspondentCol", fixed: true, width: 180 },
@@ -299,7 +611,6 @@ await test("popup loads existing widths, applies edit, saves backup, and Undo re
   assert.equal(ctrl.getRows()[0].checkbox.checked, true);
   assert.equal(ctrl.getRows()[0].pxInput.value, "489");
 
-  // Uncheck Subject and change Correspondents to 175
   ctrl.getRows()[0].checkbox.checked = false;
   await ctrl.getRows()[0].checkbox.dispatch("change");
   assert.equal(ctrl.getRows()[0].pxInput.disabled, true);
@@ -311,18 +622,15 @@ await test("popup loads existing widths, applies edit, saves backup, and Undo re
   assert.equal(getWidths(), "dateCol:132,correspondentCol:175,receivedCol:130");
   assert.equal(doc.getElementById("btn-undo").disabled, false);
 
-  // Verify backup was stored
   const stored = await api.storage.local.get(BACKUP_STORAGE_KEY);
   assert.equal(stored[BACKUP_STORAGE_KEY], initialWidths);
 
-  // Undo should restore initialWidths verbatim
   const undone = await ctrl.handleUndo();
   assert.equal(undone, true);
   assert.equal(getWidths(), initialWidths);
   assert.equal(doc.getElementById("btn-undo").disabled, true);
   assert.equal(getApplyCalls().length, 2);
 
-  // Cancel closes without calling applyWidths again
   ctrl.handleCancel();
   assert.equal(closed, true);
   assert.equal(getApplyCalls().length, 2);
@@ -388,20 +696,93 @@ await test("popup shows notice and disables Apply in Cards View", async () => {
   assert.equal(doc.getElementById("btn-apply").disabled, true);
 });
 
-/* ---------- 3. Manifest, schema, syntax, and XPI packaging ---------- */
-console.log("\n[3] Manifest, schema, syntax, and XPI checks");
+/* ---------- 3. Experiment API VM lifecycle & auto re-apply ---------- */
+console.log("\n[3] Experiment API lifecycle & automatic re-apply");
 
-await test("manifest.json has valid gecko bounds, id, allowed_spaces, and existing files", () => {
+await test("onStartup applies saved widths to rightmost Date even with Spam icon rightmost, and re-applies after #updateView rebuild", async () => {
+  const initialWidths = "dateCol:132,correspondentCol:152,receivedCol:130";
+  const env = loadExperimentInSandbox(initialWidths);
+
+  // Mail folder with Subject, Correspondents, Date, and Spam (icon) on the far right
+  const { treeTable, about3PaneWin } = createMockTreeTable([
+    { id: "subjectCol", label: "Subject", widthPx: 500 },
+    { id: "correspondentCol", label: "Correspondents", widthPx: 152 },
+    { id: "dateCol", label: "Date", widthPx: 250 },
+    { id: "junkStatusCol", label: "Spam", icon: true, resizable: false, widthPx: 24 },
+  ]);
+
+  // Simulate Betterbird's own startup #updateView() before extension loads:
+  // dateCol gets resizable=false and width=null even though junkStatusCol is to its right.
+  treeTable.simulateThunderbirdUpdateView(initialWidths);
+  assert.equal(treeTable.getCell("dateCol").dataset.resizable, "false");
+  assert.equal(treeTable.getCell("dateCol").style.getPropertyValue("width"), "");
+  assert.equal(treeTable.getCell("dateCol").style.getPropertyValue("--dateColSplitter-width"), "132px");
+
+  const tab = makeTab(about3PaneWin, "complete");
+  const mailWin = env.createMailWindow([tab]);
+
+  const ext = new env.ColWidthClass({});
+  ext.onStartup();
+
+  // Immediately after startup, dateCol must have inline width restored and marked as applied
+  assert.equal(treeTable.getCell("dateCol").style.getPropertyValue("width"), "var(--dateColSplitter-width)");
+  assert.equal(treeTable.getCell("dateCol").style.getPropertyValue("--dateColSplitter-width"), "132px");
+  assert.equal(treeTable.getCell("dateCol").getAttribute("data-tb-colwidth-applied"), "true");
+  assert.equal(treeTable.getCell("subjectCol").style.getPropertyValue("width"), "var(--subjectColSplitter-width)");
+  assert.equal(treeTable.getCell("subjectCol").style.getPropertyValue("--subjectColSplitter-width"), "");
+
+  // Now simulate a folder switch where Betterbird runs #updateView() again, wiping dateCol's inline width
+  treeTable.simulateThunderbirdUpdateView(initialWidths);
+  assert.equal(treeTable.getCell("dateCol").style.getPropertyValue("width"), "");
+
+  // Flush microtask queue so MutationObserver runs
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(treeTable.getCell("dateCol").style.getPropertyValue("width"), "var(--dateColSplitter-width)");
+  assert.equal(treeTable.getCell("dateCol").style.getPropertyValue("--dateColSplitter-width"), "132px");
+
+  // Open a new Feeds tab (still loading) with receivedCol rightmost
+  const feeds = createMockTreeTable([
+    { id: "subjectCol", label: "Subject", widthPx: 500 },
+    { id: "receivedCol", label: "Received", widthPx: 250 },
+  ]);
+  feeds.treeTable.simulateThunderbirdUpdateView(initialWidths);
+  const feedsTab = makeTab(feeds.about3PaneWin, "loading");
+  mailWin._tabmail.openTab(feedsTab);
+  // Before load finishes, width is still unset
+  assert.equal(feeds.treeTable.getCell("receivedCol").style.getPropertyValue("width"), "");
+  // Once about:3pane finishes loading, saved width is applied automatically
+  feedsTab.chromeBrowser.fireLoad();
+  assert.equal(feeds.treeTable.getCell("receivedCol").style.getPropertyValue("width"), "var(--receivedColSplitter-width)");
+  assert.equal(feeds.treeTable.getCell("receivedCol").style.getPropertyValue("--receivedColSplitter-width"), "130px");
+
+  // Disable/uninstall (onShutdown(false)) must clean up listeners, observers, and inline overrides
+  ext.onShutdown(false);
+  assert.equal(env.getWindowListenerCount(), 0);
+  assert.equal(mailWin._tabmail.getMonitorCount(), 0);
+  assert.equal(treeTable.getObserverCount(), 0);
+  assert.equal(feeds.treeTable.getObserverCount(), 0);
+  assert.equal(treeTable.getCell("dateCol").style.getPropertyValue("width"), "");
+  assert.equal(treeTable.getCell("dateCol").hasAttribute("data-tb-colwidth-applied"), false);
+  assert.equal(feeds.treeTable.getCell("receivedCol").style.getPropertyValue("width"), "");
+});
+
+/* ---------- 4. Manifest, schema, syntax, and XPI packaging ---------- */
+console.log("\n[4] Manifest, schema, syntax, and XPI checks");
+
+await test("manifest.json has valid gecko bounds, id, startup event, allowed_spaces, and existing files", () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(ROOT, "src/manifest.json"), "utf8")
   );
   assert.equal(manifest.manifest_version, 2);
   assert.equal(manifest.name, "TB_ColWidth");
-  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.version, "0.1.1");
   assert.equal(manifest.browser_specific_settings.gecko.id, "tb_colwidth@dowlen.net");
   assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, "128.0");
   assert.equal(manifest.browser_specific_settings.gecko.strict_max_version, "160.*");
   assert.deepEqual(manifest.browser_action.allowed_spaces, ["mail"]);
+  assert.deepEqual(manifest.experiment_apis.colWidth.parent.events, ["startup"]);
   assert.ok(fs.existsSync(path.join(ROOT, "src", manifest.browser_action.default_popup)));
   assert.ok(fs.existsSync(path.join(ROOT, "src", manifest.experiment_apis.colWidth.schema)));
   assert.ok(fs.existsSync(path.join(ROOT, "src", manifest.experiment_apis.colWidth.parent.script)));
@@ -433,7 +814,7 @@ await test("node --check passes on all JS source files", () => {
 });
 
 await test("built XPI exists, contains required src/ files, and excludes docs/tests/repo files", () => {
-  const xpiPath = path.join(ROOT, "dist/tb_colwidth-0.1.0-tb.xpi");
+  const xpiPath = path.join(ROOT, "dist/tb_colwidth-0.1.1-tb.xpi");
   assert.ok(fs.existsSync(xpiPath), `Missing ${xpiPath}; run scripts/build-xpi.sh first`);
 
   const listing = execFileSync(

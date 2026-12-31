@@ -1,6 +1,6 @@
 # Roadmap (Potential v2+ Features)
 
-The items below are **ideas for future versions, not commitments**. Version 0.1.0 focuses on a small, reliable global column-width editor first.
+The items below are **ideas for future versions, not commitments**.
 
 ## Emulated per-folder widths (named width sets)
 
@@ -9,10 +9,6 @@ Mozilla tracks native per-folder column widths as an open feature request ([Bug 
 - Save named width sets (for example, **Mail** and **Feeds**).
 - Assign a width set to a folder, folder type (e.g. RSS feeds vs IMAP/local mail), or account.
 - Watch folder selection changes in `about:3pane` and automatically apply the matching width set when switching folders.
-
-## Rightmost column persistence across folder switches
-
-- Observe `#updateView()` / folder changes and re-apply `width: var(--<colId>Splitter-width)` to the rightmost resizable column when it has a saved width, working around Thunderbird clearing inline `width` on `lastResizableColumn` when horizontal scroll is off.
 
 ## Import and export of width sets
 
